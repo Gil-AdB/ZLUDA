@@ -2711,6 +2711,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel_replay"
+version = "0.0.0"
+dependencies = [
+ "lz4_flex",
+ "serde",
+ "serde_json",
+ "twox-hash",
+]
+
+[[package]]
+name = "kernel_replay_mock"
+version = "0.0.0"
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2876,6 +2890,12 @@ dependencies = [
  "cc",
  "libc",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.11.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "373f5eceeeab7925e0c1098212f2fbc4d416adec9d35051a6ab251e824c1854a"
 
 [[package]]
 name = "matchers"
@@ -5355,6 +5375,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zluda_replay"
+version = "0.0.0"
+dependencies = [
+ "kernel_replay",
+ "libloading",
+ "ptx_parser",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "zluda_server_common"
 version = "0.0.0"
 dependencies = [
@@ -5397,6 +5428,7 @@ dependencies = [
  "dynasmrt",
  "format",
  "goblin",
+ "kernel_replay",
  "libc",
  "libloading",
  "parking_lot",
