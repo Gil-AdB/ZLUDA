@@ -23,6 +23,10 @@ pub(crate) struct StateTracker {
     saved_modules: FxHashSet<CUmodule>,
     library_counter: usize,
     pub(crate) override_cc: Option<(u32, u32)>,
+    /// Captures kernel launches for zluda_replay, see `capture.rs`
+    pub(crate) recorder: Option<kernel_replay::record::Recorder>,
+    /// Module whose code is currently being recorded by `record_new_library`
+    current_module: Option<CUmodule>,
 }
 
 impl StateTracker {
@@ -32,6 +36,8 @@ impl StateTracker {
             saved_modules: FxHashSet::default(),
             library_counter: 0,
             override_cc: settings.override_cc,
+            recorder: None,
+            current_module: None,
         }
     }
 
@@ -75,6 +81,7 @@ impl StateTracker {
     ) {
         self.saved_modules.insert(cu_module);
         self.library_counter += 1;
+        self.current_module = Some(cu_module);
         let code_ref = fn_logger.try_return(|| {
             unsafe { zluda_common::CodeLibraryRef::try_load(raw_image) }
                 .map_err(ErrorEntry::NonUtf8ModuleText)
@@ -129,6 +136,9 @@ impl StateTracker {
                 .map_err(ErrorEntry::IoError)
         });
         if type_ == "ptx" {
+            if let (Some(recorder), Some(module)) = (&mut self.recorder, self.current_module) {
+                recorder.on_module_ptx(module.0 as u64, submodule);
+            }
             match CString::new(submodule) {
                 Err(e) => fn_logger.log(log::ErrorEntry::NulInsideModuleText(e)),
                 Ok(submodule_cstring) => match submodule_cstring.to_str() {

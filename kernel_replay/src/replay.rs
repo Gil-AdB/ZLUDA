@@ -1,0 +1,324 @@
+//! Replaying side: rebuilds the recorded memory on another driver, launches
+//! the kernel and compares what it wrote.
+
+use crate::diff::{diff_region, RegionDiff, Tolerance};
+use crate::format::*;
+use serde::Serialize;
+
+/// The GPU driver a capture is replayed on. Handles are plain integers.
+pub trait Driver {
+    fn alloc(&mut self, size: u64) -> Result<u64, String>;
+    fn free(&mut self, addr: u64) -> Result<(), String>;
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), String>;
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), String>;
+    fn load_module(&mut self, ptx: &[u8]) -> Result<u64, String>;
+    fn unload_module(&mut self, module: u64) -> Result<(), String>;
+    fn get_function(&mut self, module: u64, name: &str) -> Result<u64, String>;
+    /// Returns address and size of a module global
+    fn get_global(&mut self, module: u64, name: &str) -> Result<(u64, u64), String>;
+    fn get_texture(&mut self, module: u64, name: &str) -> Result<u64, String>;
+    fn texture_set_format(
+        &mut self,
+        texture: u64,
+        format: u32,
+        components: i32,
+    ) -> Result<(), String>;
+    fn texture_set_address(&mut self, texture: u64, addr: u64, bytes: u64) -> Result<(), String>;
+    fn texture_set_flags(&mut self, texture: u64, flags: u32) -> Result<(), String>;
+    fn texture_set_filter_mode(&mut self, texture: u64, mode: u32) -> Result<(), String>;
+    fn texture_set_address_mode(&mut self, texture: u64, dim: i32, mode: u32)
+        -> Result<(), String>;
+    fn launch(
+        &mut self,
+        function: u64,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        args: &[u8],
+    ) -> Result<(), String>;
+    fn synchronize(&mut self) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub tolerance: Tolerance,
+    /// Also rewrite words inside input memory that look like device pointers.
+    /// Needed for kernels that follow pointers stored in device memory, but a
+    /// float or integer that happens to equal a recorded address is rewritten
+    /// too.
+    pub relocate_embedded: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Every byte is identical (up to moved pointers)
+    Exact,
+    /// Only floating point differences inside the tolerance
+    WithinTolerance,
+    Mismatch,
+    /// The launch could not be replayed
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LaunchReport {
+    pub seq: u64,
+    pub kernel: String,
+    pub status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Regions that are not identical
+    pub regions: Vec<RegionDiff>,
+    /// The recorded launch changed no memory, so this launch proves nothing
+    pub no_recorded_output: bool,
+    /// Pointer-like words found in input memory, see `Options::relocate_embedded`
+    pub embedded_pointer_candidates: u64,
+    pub embedded_pointers_relocated: bool,
+    pub notes: Vec<String>,
+}
+
+/// Maps recorded device addresses to addresses in the replay
+struct AddressMap<'a> {
+    regions: Vec<&'a Region>,
+    new_base: Vec<u64>,
+}
+
+impl<'a> AddressMap<'a> {
+    fn translate(&self, addr: u64) -> Option<u64> {
+        self.regions
+            .iter()
+            .zip(&self.new_base)
+            .find(|(region, _)| region.contains(addr))
+            .map(|(region, base)| base + (addr - region.addr))
+    }
+
+    fn base_of(&self, id: u32) -> Option<u64> {
+        self.regions
+            .iter()
+            .zip(&self.new_base)
+            .find(|(region, _)| region.id == id)
+            .map(|(_, base)| *base)
+    }
+}
+
+fn read_word(data: &[u8], offset: usize, size: usize) -> u64 {
+    let mut word = [0u8; 8];
+    word[..size].copy_from_slice(&data[offset..offset + size]);
+    u64::from_le_bytes(word)
+}
+
+fn write_word(data: &mut [u8], offset: usize, size: usize, value: u64) {
+    data[offset..offset + size].copy_from_slice(&value.to_le_bytes()[..size]);
+}
+
+struct Resources {
+    module: Option<u64>,
+    allocations: Vec<u64>,
+}
+
+/// Replay one launch and compare the result with the recording.
+pub fn replay_launch(
+    store: &Store,
+    info: &CaptureInfo,
+    launch: &Launch,
+    driver: &mut dyn Driver,
+    options: Options,
+) -> LaunchReport {
+    let mut report = LaunchReport {
+        seq: launch.seq,
+        kernel: launch.kernel.clone(),
+        status: Status::Error,
+        error: None,
+        regions: Vec::new(),
+        no_recorded_output: false,
+        embedded_pointer_candidates: 0,
+        embedded_pointers_relocated: options.relocate_embedded,
+        notes: launch.notes.clone(),
+    };
+    let mut resources = Resources {
+        module: None,
+        allocations: Vec::new(),
+    };
+    let result = replay_inner(
+        store,
+        info,
+        launch,
+        driver,
+        options,
+        &mut report,
+        &mut resources,
+    );
+    for addr in resources.allocations {
+        if let Err(e) = driver.free(addr) {
+            report.notes.push(format!("freeing memory failed: {e}"));
+        }
+    }
+    if let Some(module) = resources.module {
+        if let Err(e) = driver.unload_module(module) {
+            report.notes.push(format!("unloading module failed: {e}"));
+        }
+    }
+    match result {
+        Ok(status) => report.status = status,
+        Err(e) => {
+            report.status = Status::Error;
+            report.error = Some(e);
+        }
+    }
+    report
+}
+
+fn replay_inner(
+    store: &Store,
+    info: &CaptureInfo,
+    launch: &Launch,
+    driver: &mut dyn Driver,
+    options: Options,
+    report: &mut LaunchReport,
+    resources: &mut Resources,
+) -> Result<Status, String> {
+    let ptr_size = info.pointer_size as usize;
+    if ptr_size != 4 && ptr_size != 8 {
+        return Err(format!("unsupported pointer size {ptr_size}"));
+    }
+    if launch.result != 0 {
+        return Err(format!(
+            "the recorded launch failed with CUresult {}",
+            launch.result
+        ));
+    }
+    if let Some(region) = launch.regions.iter().find(|r| r.error.is_some()) {
+        return Err(format!(
+            "region {} was not recorded: {}",
+            region.id,
+            region.error.as_deref().unwrap_or_default()
+        ));
+    }
+
+    let ptx = store
+        .get_module(&launch.module)
+        .map_err(|e| format!("reading module {}: {e}", launch.module))?;
+    let module = driver.load_module(&ptx)?;
+    resources.module = Some(module);
+
+    let mut map = AddressMap {
+        regions: launch.regions.iter().collect(),
+        new_base: Vec::with_capacity(launch.regions.len()),
+    };
+    for region in &launch.regions {
+        let base = match &region.kind {
+            RegionKind::Alloc => {
+                let addr = driver.alloc(region.size)?;
+                resources.allocations.push(addr);
+                addr
+            }
+            RegionKind::Global { name } => {
+                let (addr, size) = driver.get_global(module, name)?;
+                if size != region.size {
+                    return Err(format!(
+                        "global {name} has size {size}, the recording has {}",
+                        region.size
+                    ));
+                }
+                addr
+            }
+        };
+        map.new_base.push(base);
+    }
+
+    // Upload the recorded input memory
+    for (region, base) in launch.regions.iter().zip(map.new_base.clone()) {
+        let mut data = store
+            .get_region(region.size, &region.pre)
+            .map_err(|e| format!("reading region {}: {e}", region.id))?;
+        for offset in (0..data.len().saturating_sub(ptr_size - 1)).step_by(ptr_size) {
+            let value = read_word(&data, offset, ptr_size);
+            if let Some(translated) = map.translate(value) {
+                report.embedded_pointer_candidates += 1;
+                if options.relocate_embedded {
+                    write_word(&mut data, offset, ptr_size, translated);
+                }
+            }
+        }
+        driver.write(base, &data)?;
+    }
+
+    // Kernel arguments with their pointers moved to the new allocations
+    let mut args = from_hex(&launch.args)?;
+    for pointer in &launch.arg_pointers {
+        let offset = pointer.offset as usize;
+        if offset + ptr_size > args.len() {
+            return Err(format!("argument pointer at {offset} is out of bounds"));
+        }
+        let base = map
+            .base_of(pointer.region)
+            .ok_or_else(|| format!("argument points at unknown region {}", pointer.region))?;
+        write_word(&mut args, offset, ptr_size, base + pointer.region_offset);
+    }
+
+    for texture in &launch.textures {
+        let base = texture
+            .region
+            .and_then(|id| map.base_of(id))
+            .ok_or_else(|| format!("texture {} is not bound to a recorded region", texture.name))?;
+        let handle = driver.get_texture(module, &texture.name)?;
+        if let (Some(format), Some(components)) = (texture.format, texture.components) {
+            driver.texture_set_format(handle, format, components)?;
+        }
+        driver.texture_set_address(handle, base + texture.region_offset, texture.bytes)?;
+        if let Some(flags) = texture.flags {
+            driver.texture_set_flags(handle, flags)?;
+        }
+        if let Some(mode) = texture.filter_mode {
+            driver.texture_set_filter_mode(handle, mode)?;
+        }
+        for (dim, mode) in &texture.address_modes {
+            driver.texture_set_address_mode(handle, *dim, *mode)?;
+        }
+    }
+
+    let function = driver.get_function(module, &launch.kernel)?;
+    driver.launch(
+        function,
+        launch.grid,
+        launch.block,
+        launch.shared_mem_bytes,
+        &args,
+    )?;
+    driver.synchronize()?;
+
+    report.no_recorded_output = !launch.regions.iter().any(|r| r.is_output());
+    let is_relocated = |expected: u64, actual: u64| map.translate(expected) == Some(actual);
+    let mut status = Status::Exact;
+    for (region, base) in launch.regions.iter().zip(&map.new_base) {
+        let expected = store
+            .get_region(region.size, &region.post)
+            .map_err(|e| format!("reading region {}: {e}", region.id))?;
+        let mut actual = vec![0u8; expected.len()];
+        for (index, chunk) in actual.chunks_mut(CHUNK_SIZE).enumerate() {
+            driver.read(base + (index * CHUNK_SIZE) as u64, chunk)?;
+        }
+        if expected == actual {
+            continue;
+        }
+        let mut diff = diff_region(
+            &expected,
+            &actual,
+            info.pointer_size,
+            options.tolerance,
+            &is_relocated,
+        );
+        diff.region = region.id;
+        diff.is_output = region.is_output();
+        if diff.words_mismatched > 0 {
+            status = Status::Mismatch;
+        } else if diff.words_within_tolerance > 0 && status == Status::Exact {
+            status = Status::WithinTolerance;
+        }
+        if diff.words_mismatched > 0 || diff.words_within_tolerance > 0 {
+            report.regions.push(diff);
+        }
+    }
+    Ok(status)
+}

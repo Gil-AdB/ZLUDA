@@ -1,0 +1,10 @@
+[package]
+name = "kernel_replay_mock"
+version = "0.0.0"
+edition = "2021"
+description = "Fake CUDA driver that runs on the CPU, for testing kernel capture and replay without a GPU"
+publish = false
+
+[lib]
+name = "kernel_replay_mock"
+crate-type = ["cdylib"]

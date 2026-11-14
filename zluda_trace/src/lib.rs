@@ -910,13 +910,24 @@ cuda_function_declarations!(
             cuDeviceGetAttribute,
             cuDeviceComputeCapability,
             cuModuleLoadFatBinary,
-            cuLibraryLoadData
+            cuLibraryLoadData,
+            cuModuleUnload,
+            cuModuleGetGlobal_v2,
+            cuModuleGetTexRef,
+            cuMemAlloc_v2,
+            cuMemFree_v2,
+            cuTexRefSetAddress_v2,
+            cuTexRefSetFormat,
+            cuTexRefSetFlags,
+            cuTexRefSetFilterMode,
+            cuTexRefSetAddressMode
         ],
     extern_redirect_with_pre_post <= [cuLaunchKernel],
     override_fn_core <= [cuGetProcAddress, cuGetProcAddress_v2],
     override_fn_full <= [cuGetExportTable],
 );
 
+mod capture;
 mod dark_api;
 mod log;
 #[cfg_attr(windows, path = "os_win.rs")]
@@ -1266,7 +1277,8 @@ impl GlobalDelayedState {
                 return LateInit::Error;
             }
         };
-        let cuda_state = trace::StateTracker::new(&settings);
+        let mut cuda_state = trace::StateTracker::new(&settings);
+        capture::init(&mut cuda_state, &settings, logger);
         let delayed_state = GlobalDelayedState {
             libcuda,
             cuda_state,
@@ -1400,13 +1412,14 @@ pub(crate) fn cuModuleLoadDataEx_Post(
 
 #[allow(non_snake_case)]
 pub(crate) fn cuModuleGetFunction_Post(
-    _hfunc: *mut CUfunction,
-    _hmod: CUmodule,
-    _name: *const ::std::os::raw::c_char,
-    _state: &mut trace::StateTracker,
+    hfunc: *mut CUfunction,
+    hmod: CUmodule,
+    name: *const ::std::os::raw::c_char,
+    state: &mut trace::StateTracker,
     _fn_logger: &mut FnCallLog,
-    _result: CUresult,
+    result: CUresult,
 ) {
+    capture::module_get_function(state, hfunc, hmod, name, result)
 }
 
 #[allow(non_snake_case)]
@@ -1483,21 +1496,31 @@ pub(crate) fn cuLibraryLoadData_Post(
 
 #[allow(non_snake_case)]
 pub(crate) fn cuLaunchKernel_Pre(
-    _f: CUfunction,
-    _gridDimX: ::std::os::raw::c_uint,
-    _gridDimY: ::std::os::raw::c_uint,
-    _gridDimZ: ::std::os::raw::c_uint,
-    _blockDimX: ::std::os::raw::c_uint,
-    _blockDimY: ::std::os::raw::c_uint,
-    _blockDimZ: ::std::os::raw::c_uint,
-    _sharedMemBytes: ::std::os::raw::c_uint,
+    f: CUfunction,
+    gridDimX: ::std::os::raw::c_uint,
+    gridDimY: ::std::os::raw::c_uint,
+    gridDimZ: ::std::os::raw::c_uint,
+    blockDimX: ::std::os::raw::c_uint,
+    blockDimY: ::std::os::raw::c_uint,
+    blockDimZ: ::std::os::raw::c_uint,
+    sharedMemBytes: ::std::os::raw::c_uint,
     _hStream: CUstream,
-    _kernelParams: *mut *mut ::std::os::raw::c_void,
-    _extra: *mut *mut ::std::os::raw::c_void,
-    _libcuda: &mut CudaDynamicFns,
-    _cuda_state: &mut trace::StateTracker,
+    kernelParams: *mut *mut ::std::os::raw::c_void,
+    extra: *mut *mut ::std::os::raw::c_void,
+    libcuda: &mut CudaDynamicFns,
+    cuda_state: &mut trace::StateTracker,
     _logger: &mut FnCallLog,
-) {
+) -> Option<kernel_replay::record::Pending> {
+    capture::launch_kernel_pre(
+        cuda_state,
+        libcuda,
+        f,
+        [gridDimX, gridDimY, gridDimZ],
+        [blockDimX, blockDimY, blockDimZ],
+        sharedMemBytes,
+        kernelParams,
+        extra,
+    )
 }
 
 #[allow(non_snake_case)]
@@ -1513,10 +1536,142 @@ pub(crate) fn cuLaunchKernel_Post(
     _hStream: CUstream,
     _kernelParams: *mut *mut ::std::os::raw::c_void,
     _extra: *mut *mut ::std::os::raw::c_void,
-    _pre_state: (),
-    _libcuda: &mut CudaDynamicFns,
-    _cuda_state: &mut trace::StateTracker,
+    pre_state: Option<kernel_replay::record::Pending>,
+    libcuda: &mut CudaDynamicFns,
+    cuda_state: &mut trace::StateTracker,
     _logger: &mut FnCallLog,
-    _result: CUresult,
+    result: CUresult,
 ) {
+    capture::launch_kernel_post(cuda_state, libcuda, pre_state, result)
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuModuleUnload_Post(
+    hmod: CUmodule,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
+        recorder.on_module_unload(hmod.0 as u64);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuModuleGetGlobal_v2_Post(
+    dptr: *mut CUdeviceptr,
+    bytes: *mut usize,
+    hmod: CUmodule,
+    name: *const ::std::os::raw::c_char,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    capture::module_get_global(state, dptr, bytes, hmod, name, result)
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuModuleGetTexRef_Post(
+    pTexRef: *mut CUtexref,
+    hmod: CUmodule,
+    name: *const ::std::os::raw::c_char,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    capture::module_get_tex_ref(state, pTexRef, hmod, name, result)
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuMemAlloc_v2_Post(
+    dptr: *mut CUdeviceptr,
+    bytesize: usize,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(()), false) = (&mut state.recorder, result, dptr.is_null()) {
+        recorder.on_alloc(unsafe { (*dptr).0 } as u64, bytesize as u64);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuMemFree_v2_Post(
+    dptr: CUdeviceptr,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
+        recorder.on_free(dptr.0 as u64);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuTexRefSetAddress_v2_Post(
+    _ByteOffset: *mut usize,
+    hTexRef: CUtexref,
+    dptr: CUdeviceptr,
+    bytes: usize,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
+        recorder.on_texture_address(hTexRef as u64, dptr.0 as u64, bytes as u64);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuTexRefSetFormat_Post(
+    hTexRef: CUtexref,
+    fmt: CUarray_format,
+    NumPackedComponents: ::std::os::raw::c_int,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
+        recorder.on_texture_format(hTexRef as u64, fmt.0, NumPackedComponents);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuTexRefSetFlags_Post(
+    hTexRef: CUtexref,
+    Flags: ::std::os::raw::c_uint,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
+        recorder.on_texture_flags(hTexRef as u64, Flags);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuTexRefSetFilterMode_Post(
+    hTexRef: CUtexref,
+    fm: CUfilter_mode,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
+        recorder.on_texture_filter_mode(hTexRef as u64, fm.0);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuTexRefSetAddressMode_Post(
+    hTexRef: CUtexref,
+    dim: ::std::os::raw::c_int,
+    am: CUaddress_mode,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
+        recorder.on_texture_address_mode(hTexRef as u64, dim, am.0);
+    }
 }

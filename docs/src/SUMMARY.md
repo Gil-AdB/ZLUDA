@@ -15,3 +15,4 @@
 
 # For developers
 - [Building from source](./building.md)
+- [Kernel capture and replay](./kernel_replay.md)
