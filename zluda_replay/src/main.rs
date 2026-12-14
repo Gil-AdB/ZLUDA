@@ -20,7 +20,8 @@ environment variable ZLUDA_CAPTURE=1 (or ZLUDA_CAPTURE_DIR=<dir>).
 
 OPTIONS for run:
     --cuda <PATH>          CUDA driver library to replay on
-                           (default: nvcuda.dll on Windows, libcuda.so.1 on Linux)
+                           (default: the system nvcuda.dll on Windows,
+                           libcuda.so.1 on Linux)
     --device <N>           CUDA device ordinal (default: 0)
     --kernel <TEXT>        Replay only kernels whose name contains TEXT
     --launch <SEQ>         Replay only the launch with this sequence number
@@ -39,11 +40,18 @@ EXIT CODE:
     2  at least one launch could not be replayed, or another error
 ";
 
-fn default_cuda_library() -> &'static str {
+// On Windows a bare "nvcuda.dll" is searched in the application directory
+// first. zluda_replay.exe ships next to ZLUDA's nvcuda.dll, so on an NVIDIA
+// machine the bare name would load ZLUDA instead of the NVIDIA driver. The
+// full system path avoids that, and zluda.exe still redirects it because it
+// matches loads by file name. A 32-bit process gets SysWOW64 through WOW64
+// file system redirection.
+fn default_cuda_library() -> String {
     if cfg!(windows) {
-        "nvcuda.dll"
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        format!(r"{system_root}\System32\nvcuda.dll")
     } else {
-        "libcuda.so.1"
+        "libcuda.so.1".to_string()
     }
 }
 
@@ -68,7 +76,7 @@ fn parse_run_args(mut args: impl Iterator<Item = String>) -> Result<RunArgs, Str
     let mut capture = None;
     let mut result = RunArgs {
         capture: PathBuf::new(),
-        cuda: default_cuda_library().to_string(),
+        cuda: default_cuda_library(),
         device: 0,
         kernel: None,
         launch: None,
@@ -285,7 +293,7 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
 }
 
 fn selftest(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
-    let mut cuda = default_cuda_library().to_string();
+    let mut cuda = default_cuda_library();
     let mut device = 0;
     while let Some(arg) = args.next() {
         match arg.as_str() {
