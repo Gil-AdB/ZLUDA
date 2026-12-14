@@ -116,16 +116,18 @@ fn try_use_ninja(cmake: &mut Config) {
 // Source: https://stackoverflow.com/a/73603419
 // We resort to this garbage because Cargo is ideologically opposed to
 // being useful, see here: https://github.com/rust-lang/cargo/issues/11054
+// OUT_DIR is `<target>/<profile>/build/<crate>-<hash>/out` with older Cargo
+// and `<target>/<profile>/build/<crate>/<hash>/out` with newer Cargo, so look
+// for the profile among all the ancestors instead of at a fixed depth.
 fn try_get_build_profile_name() -> String {
-    let mut path = PathBuf::from(env::var("OUT_DIR").unwrap());
-    path.pop();
-    path.pop();
-    path.pop();
-    let name = path.file_name().unwrap().to_str().unwrap();
-    if !["debug", "dev-llvm", "release", "release-lto"].contains(&name) {
-        panic!("Unknown build profile: {}", name);
-    }
-    name.to_string()
+    const PROFILES: [&str; 4] = ["debug", "dev-llvm", "release", "release-lto"];
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    out_dir
+        .ancestors()
+        .filter_map(|dir| dir.file_name()?.to_str())
+        .find(|name| PROFILES.contains(name))
+        .unwrap_or_else(|| panic!("Unknown build profile in OUT_DIR: {}", out_dir.display()))
+        .to_string()
 }
 
 fn get_llvm_build_path(llvm_build_dir: &PathBuf, cmake_profile: &str) -> PathBuf {
