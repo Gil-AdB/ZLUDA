@@ -927,7 +927,6 @@ cuda_function_declarations!(
             cuModuleLoadFatBinary,
             cuLibraryLoadData,
             cuModuleUnload,
-            cuModuleGetGlobal_v2,
             cuModuleGetTexRef,
             cuMemAlloc_v2,
             cuMemFree_v2,
@@ -937,7 +936,7 @@ cuda_function_declarations!(
             cuTexRefSetFilterMode,
             cuTexRefSetAddressMode
         ],
-    extern_redirect_with_pre_post <= [cuLaunchKernel],
+    extern_redirect_with_pre_post <= [cuLaunchKernel, cuModuleGetGlobal_v2],
     override_fn_core <= [cuGetProcAddress, cuGetProcAddress_v2],
     override_fn_full <= [cuGetExportTable],
 );
@@ -1569,16 +1568,32 @@ pub(crate) fn cuModuleUnload_Post(
 }
 
 #[allow(non_snake_case)]
+pub(crate) fn cuModuleGetGlobal_v2_Pre(
+    _dptr: *mut CUdeviceptr,
+    _bytes: *mut usize,
+    _hmod: CUmodule,
+    _name: *const ::std::os::raw::c_char,
+    _libcuda: &mut CudaDynamicFns,
+    _state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+) {
+}
+
+// Has a pre hook only so that the post hook gets the driver, see
+// `capture::module_get_global`
+#[allow(non_snake_case)]
 pub(crate) fn cuModuleGetGlobal_v2_Post(
     dptr: *mut CUdeviceptr,
     bytes: *mut usize,
     hmod: CUmodule,
     name: *const ::std::os::raw::c_char,
+    _pre_state: (),
+    libcuda: &mut CudaDynamicFns,
     state: &mut trace::StateTracker,
     _fn_logger: &mut FnCallLog,
     result: CUresult,
 ) {
-    capture::module_get_global(state, dptr, bytes, hmod, name, result)
+    capture::module_get_global(state, libcuda, dptr, bytes, hmod, name, result)
 }
 
 #[allow(non_snake_case)]
