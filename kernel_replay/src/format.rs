@@ -153,6 +153,8 @@ const ZERO_PREFIX: &str = "zero:";
 pub struct Store {
     root: PathBuf,
     known_blobs: HashSet<String>,
+    /// Bytes this `Store` has written to disk so far
+    bytes_written: u64,
 }
 
 impl Store {
@@ -167,6 +169,7 @@ impl Store {
         Ok(Store {
             root: root.to_path_buf(),
             known_blobs: HashSet::new(),
+            bytes_written: 0,
         })
     }
 
@@ -183,6 +186,7 @@ impl Store {
             Store {
                 root: root.to_path_buf(),
                 known_blobs: HashSet::new(),
+                bytes_written: 0,
             },
             info,
         ))
@@ -190,6 +194,11 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Bytes of blobs and modules this `Store` has written to disk so far
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
     }
 
     fn blob_path(&self, hash: &str) -> PathBuf {
@@ -213,8 +222,10 @@ impl Store {
             // Write to a temporary name first, a crash must not leave a
             // truncated blob behind under its final name
             let temp = path.with_extension("tmp");
-            fs::write(&temp, lz4_flex::compress_prepend_size(data))?;
+            let compressed = lz4_flex::compress_prepend_size(data);
+            fs::write(&temp, &compressed)?;
             fs::rename(&temp, &path)?;
+            self.bytes_written += compressed.len() as u64;
         }
         self.known_blobs.insert(hash.clone());
         Ok(hash)
@@ -253,6 +264,7 @@ impl Store {
         let path = self.root.join("modules").join(format!("{hash}.ptx"));
         if !path.exists() {
             fs::write(path, ptx)?;
+            self.bytes_written += ptx.len() as u64;
         }
         Ok(hash)
     }
