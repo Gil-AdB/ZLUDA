@@ -177,22 +177,34 @@ pub(crate) fn module_get_function(
 
 pub(crate) fn module_get_global(
     state: &mut trace::StateTracker,
+    libcuda: &mut CudaDynamicFns,
     dptr: *mut CUdeviceptr,
     bytes: *mut usize,
     module: CUmodule,
-    name: *const c_char,
+    name_ptr: *const c_char,
     result: CUresult,
 ) {
-    // Both outputs are optional in CUDA, without them there's no region
-    let (Some(recorder), Ok(()), false, false) =
-        (&mut state.recorder, result, dptr.is_null(), bytes.is_null())
-    else {
+    // Both outputs are optional in CUDA, without the address there's no region
+    let (Some(recorder), Ok(()), false) = (&mut state.recorder, result, dptr.is_null()) else {
         return;
     };
-    if let Some(name) = unsafe { name_of(name) } {
-        let (addr, size) = unsafe { ((*dptr).0 as u64, *bytes as u64) };
-        recorder.on_global(module.0 as u64, &name, addr, size);
-    }
+    let Some(name) = (unsafe { name_of(name_ptr) }) else {
+        return;
+    };
+    let size = if bytes.is_null() {
+        // PhysX asks only for the address of its constant buffers, ask the
+        // driver for the size on its behalf
+        let mut addr = CUdeviceptr_v2(ptr::null_mut());
+        let mut size = 0usize;
+        match libcuda.cuModuleGetGlobal_v2(&mut addr, &mut size, module, name_ptr) {
+            Some(Ok(())) => size,
+            _ => return,
+        }
+    } else {
+        unsafe { *bytes }
+    };
+    let addr = unsafe { (*dptr).0 } as u64;
+    recorder.on_global(module.0 as u64, &name, addr, size as u64);
 }
 
 pub(crate) fn module_get_tex_ref(
