@@ -25,6 +25,9 @@ pub enum RegionSelection {
     Args,
 }
 
+/// Default for `ZLUDA_CAPTURE_MAX_MB`
+pub const DEFAULT_MAX_MB: u64 = 4096;
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub dir: PathBuf,
@@ -37,6 +40,10 @@ pub struct Settings {
     /// If not empty, capture only kernels whose name contains one of these
     pub kernels: Vec<String>,
     pub regions: RegionSelection,
+    /// Stop capturing new launches once the capture holds this many bytes.
+    /// A launch that is already being captured still finishes, so the
+    /// capture can end up larger by up to two snapshots of the GPU memory.
+    pub max_bytes: u64,
 }
 
 impl Settings {
@@ -47,7 +54,8 @@ impl Settings {
     /// * `ZLUDA_CAPTURE=1` enables capturing into `<default_parent>/capture`
     /// * `ZLUDA_CAPTURE_PER_KERNEL`, `ZLUDA_CAPTURE_SKIP`, `ZLUDA_CAPTURE_EVERY`,
     ///   `ZLUDA_CAPTURE_KERNELS` (comma separated substrings),
-    ///   `ZLUDA_CAPTURE_REGIONS` (`all` or `args`)
+    ///   `ZLUDA_CAPTURE_REGIONS` (`all` or `args`),
+    ///   `ZLUDA_CAPTURE_MAX_MB` (size limit in MiB, `0` for none)
     pub fn from_env(default_parent: Option<&Path>) -> Option<Self> {
         Self::from_lookup(default_parent, |name| std::env::var(name).ok())
     }
@@ -90,6 +98,10 @@ impl Settings {
             every: number("ZLUDA_CAPTURE_EVERY", 1).max(1),
             kernels,
             regions,
+            max_bytes: match number("ZLUDA_CAPTURE_MAX_MB", DEFAULT_MAX_MB) {
+                0 => u64::MAX,
+                mb => mb.saturating_mul(1024 * 1024),
+            },
         })
     }
 }
@@ -150,6 +162,7 @@ pub struct Recorder {
     counters: HashMap<String, KernelCounter>,
     seq: u64,
     unsupported_args_logged: bool,
+    size_limit_logged: bool,
 }
 
 impl Recorder {
@@ -180,6 +193,7 @@ impl Recorder {
             counters: HashMap::new(),
             seq: 0,
             unsupported_args_logged: false,
+            size_limit_logged: false,
         })
     }
 
@@ -351,6 +365,16 @@ impl Recorder {
             }
             return None;
         };
+        if self.store.bytes_written() >= self.settings.max_bytes {
+            if !self.size_limit_logged {
+                self.size_limit_logged = true;
+                self.store.log_error(&format!(
+                    "capture reached its size limit of {} bytes, no further launches are captured (ZLUDA_CAPTURE_MAX_MB)",
+                    self.settings.max_bytes
+                ));
+            }
+            return None;
+        }
         if !self.should_capture(&kernel) {
             return None;
         }

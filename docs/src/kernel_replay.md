@@ -30,6 +30,7 @@ The capture is written to a `capture` directory inside the trace directory. Reco
 | `ZLUDA_CAPTURE_SKIP` | `0` | How many launches of each kernel to let pass first, to get past startup |
 | `ZLUDA_CAPTURE_EVERY` | `1` | After the skipped ones, record only every n-th launch of each kernel |
 | `ZLUDA_CAPTURE_KERNELS` | all | Comma separated list, record only kernels whose name contains one of the entries |
+| `ZLUDA_CAPTURE_MAX_MB` | `4096` | Stop recording new launches once the capture holds this many MiB, `0` for no limit. The launch being recorded when the limit is reached still finishes, so the capture can end up larger by up to two copies of the GPU memory |
 | `ZLUDA_CAPTURE_REGIONS` | `all` | `args` records only allocations that kernel arguments or textures point into. Much faster, but wrong for kernels that follow pointers stored in GPU memory |
 
 ## Replay

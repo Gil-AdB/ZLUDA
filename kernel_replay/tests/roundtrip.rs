@@ -221,6 +221,7 @@ fn settings(dir: &PathBuf) -> Settings {
         every: 1,
         kernels: Vec::new(),
         regions: RegionSelection::All,
+        max_bytes: u64::MAX,
     }
 }
 
@@ -493,6 +494,51 @@ fn capture_limits_are_respected() {
 }
 
 #[test]
+fn capture_stops_at_size_limit() {
+    let dir = temp_dir("size_limit");
+    let mut gpu = FakeGpu::new(4, 0x1000_0000);
+    let mut settings = settings(&dir);
+    settings.per_kernel = 10;
+    // Room for the module but not for more than one launch
+    settings.max_bytes = PTX.len() as u64 + 1;
+    let mut recorder = Recorder::new(settings, 4, "test".into()).unwrap();
+    let data = gpu.alloc(4000).unwrap();
+    recorder.on_alloc(data, 4000);
+    let values: Vec<u8> = (0..1000u32)
+        .flat_map(|i| (i as f32).to_le_bytes())
+        .collect();
+    gpu.write(data, &values).unwrap();
+    let module = gpu.load_module(PTX).unwrap();
+    recorder.on_module_ptx(module, PTX);
+    let function = gpu.get_function(module, "scale").unwrap();
+    recorder.on_function(function, module, "scale");
+    let mut args = pointer(data, 4);
+    args.extend(pointer(data, 4));
+    args.extend(1000u32.to_le_bytes());
+    let mut captured = 0;
+    for _ in 0..5 {
+        let pending = recorder.pre_launch(
+            &mut gpu,
+            LaunchParams {
+                function,
+                grid: [1, 1, 1],
+                block: [1, 1, 1],
+                shared_mem_bytes: 0,
+                args: Some(&args),
+            },
+        );
+        if let Some(pending) = pending {
+            captured += 1;
+            recorder.post_launch(&mut gpu, pending, 0);
+        }
+    }
+    // The first launch is still under the limit and finishes, later ones are not captured
+    assert_eq!(captured, 1);
+    let (store, _) = Store::open(&dir).unwrap();
+    assert_eq!(store.launches().unwrap().len(), 1);
+}
+
+#[test]
 fn settings_are_read_from_the_environment() {
     let env = |pairs: &'static [(&'static str, &'static str)]| {
         move |name: &str| {
@@ -511,6 +557,7 @@ fn settings_are_read_from_the_environment() {
         (settings.per_kernel, settings.skip, settings.every),
         (2, 0, 1)
     );
+    assert_eq!(settings.max_bytes, 4096 * 1024 * 1024);
     let settings = Settings::from_lookup(
         None,
         env(&[
@@ -518,9 +565,11 @@ fn settings_are_read_from_the_environment() {
             ("ZLUDA_CAPTURE_PER_KERNEL", "5"),
             ("ZLUDA_CAPTURE_KERNELS", "integrate, collide"),
             ("ZLUDA_CAPTURE_REGIONS", "args"),
+            ("ZLUDA_CAPTURE_MAX_MB", "0"),
         ]),
     )
     .unwrap();
+    assert_eq!(settings.max_bytes, u64::MAX);
     assert_eq!(settings.dir, PathBuf::from("/captures/a"));
     assert_eq!(settings.per_kernel, 5);
     assert_eq!(settings.kernels, ["integrate", "collide"]);
