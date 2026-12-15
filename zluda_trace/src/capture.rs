@@ -109,6 +109,33 @@ unsafe fn packed_arguments<'a>(extra: *mut *mut c_void) -> Option<&'a [u8]> {
     }
 }
 
+/// Copies the arguments of a `kernelParams` launch into a packed parameter
+/// buffer, the layout a launch through `extra` would use
+unsafe fn pack_kernel_params(
+    kernel_params: *mut *mut c_void,
+    layout: &[kernel_replay::ptx_params::ParamSlot],
+) -> Vec<u8> {
+    let end = layout
+        .iter()
+        .map(|slot| slot.offset as usize + slot.size as usize)
+        .max()
+        .unwrap_or(0);
+    let mut buffer = vec![0u8; end];
+    for (index, slot) in layout.iter().enumerate() {
+        let source = *kernel_params.add(index);
+        if source.is_null() || slot.size == 0 {
+            continue;
+        }
+        let offset = slot.offset as usize;
+        ptr::copy_nonoverlapping(
+            source.cast::<u8>(),
+            buffer[offset..offset + slot.size as usize].as_mut_ptr(),
+            slot.size as usize,
+        );
+    }
+    buffer
+}
+
 pub(crate) fn launch_kernel_pre(
     state: &mut trace::StateTracker,
     libcuda: &mut CudaDynamicFns,
@@ -120,10 +147,14 @@ pub(crate) fn launch_kernel_pre(
     extra: *mut *mut c_void,
 ) -> Option<Pending> {
     let recorder = state.recorder.as_mut()?;
+    let packed_from_pointers;
     let args = if kernel_params.is_null() {
         unsafe { packed_arguments(extra) }
     } else {
-        None
+        packed_from_pointers = recorder
+            .param_layout(function.0 as u64)
+            .map(|layout| unsafe { pack_kernel_params(kernel_params, layout) });
+        packed_from_pointers.as_deref()
     };
     let mut device = TracedDevice {
         libcuda,

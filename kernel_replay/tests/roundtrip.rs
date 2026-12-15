@@ -326,7 +326,7 @@ fn replay_scale(ptr_size: usize, name: &str, factor: f32, tolerance: Tolerance) 
         &mut gpu,
         Options {
             tolerance,
-            relocate_embedded: false,
+            ..Options::default()
         },
     );
     assert_eq!(report.error, None);
@@ -385,8 +385,14 @@ fn replay_on_wrong_gpu_is_a_mismatch() {
     );
 }
 
-fn replay_indirect(ptr_size: usize, relocate_embedded: bool) -> (Status, u64) {
-    let dir = temp_dir(&format!("indirect{ptr_size}{relocate_embedded}"));
+fn replay_indirect(
+    ptr_size: usize,
+    relocate_embedded: bool,
+    relocate_align: u64,
+) -> (Status, u64) {
+    let dir = temp_dir(&format!(
+        "indirect{ptr_size}{relocate_embedded}{relocate_align}"
+    ));
     let mut gpu = FakeGpu::new(ptr_size, 0x1000_0000);
     let mut recorder = Recorder::new(settings(&dir), ptr_size as u8, "test".into()).unwrap();
     let data = gpu.alloc(40).unwrap();
@@ -426,6 +432,8 @@ fn replay_indirect(ptr_size: usize, relocate_embedded: bool) -> (Status, u64) {
         Options {
             tolerance: Tolerance::default(),
             relocate_embedded,
+            relocate_align,
+            ..Options::default()
         },
     );
     (report.status, report.embedded_pointer_candidates)
@@ -435,13 +443,19 @@ fn replay_indirect(ptr_size: usize, relocate_embedded: bool) -> (Status, u64) {
 fn pointers_stored_in_device_memory_need_relocation() {
     for ptr_size in [4, 8] {
         // Without relocation the kernel follows a stale pointer
-        let (status, candidates) = replay_indirect(ptr_size, false);
+        let (status, candidates) = replay_indirect(ptr_size, false, 0);
         assert_eq!(status, Status::Error);
         assert_eq!(candidates, 1);
         // With relocation the pointer is fixed up, and the pointer that stays
         // in the descriptor is not reported as a difference
-        let (status, _) = replay_indirect(ptr_size, true);
+        let (status, _) = replay_indirect(ptr_size, true, 0);
         assert_eq!(status, Status::Exact);
+        // An aligned pointer is still fixed up when only multiples are rewritten
+        let (status, _) = replay_indirect(ptr_size, true, 4);
+        assert_eq!(status, Status::Exact);
+        // No address here is a multiple of this, so nothing is rewritten
+        let (status, _) = replay_indirect(ptr_size, true, 1 << 40);
+        assert_eq!(status, Status::Error);
     }
 }
 
@@ -536,6 +550,125 @@ fn capture_stops_at_size_limit() {
     assert_eq!(captured, 1);
     let (store, _) = Store::open(&dir).unwrap();
     assert_eq!(store.launches().unwrap().len(), 1);
+}
+
+/// Sets up `scale` on the fake GPU with `data` as both input and output,
+/// returns the recorder, the GPU and the launch arguments
+fn scale_on(name: &str, data_size: u64) -> (Recorder, FakeGpu, u64, u64, Vec<u8>, u64) {
+    let dir = temp_dir(name);
+    let mut gpu = FakeGpu::new(4, 0x1000_0000);
+    let mut recorder = Recorder::new(settings(&dir), 4, "test".into()).unwrap();
+    let data = gpu.alloc(data_size).unwrap();
+    recorder.on_alloc(data, data_size);
+    gpu.write(data, &vec![1u8; data_size as usize]).unwrap();
+    let module = gpu.load_module(PTX).unwrap();
+    recorder.on_module_ptx(module, PTX);
+    let function = gpu.get_function(module, "scale").unwrap();
+    recorder.on_function(function, module, "scale");
+    let mut args = pointer(data, 4);
+    args.extend(pointer(data, 4));
+    args.extend(((data_size / 4) as u32).to_le_bytes());
+    (recorder, gpu, function, data, args, module)
+}
+
+fn try_capture(recorder: &mut Recorder, gpu: &mut FakeGpu, function: u64, args: &[u8]) -> bool {
+    let pending = recorder.pre_launch(
+        gpu,
+        LaunchParams {
+            function,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_mem_bytes: 0,
+            args: Some(args),
+        },
+    );
+    match pending {
+        Some(pending) => {
+            recorder.post_launch(gpu, pending, 0);
+            true
+        }
+        None => false,
+    }
+}
+
+#[test]
+fn mapped_host_memory_is_captured() {
+    let (mut recorder, mut gpu, function, data, args, _) = scale_on("host_mapped", 64);
+    // The fake GPU has no host memory, an ordinary allocation stands in for
+    // the device side of the mapping
+    let mapped = gpu.alloc(4096).unwrap();
+    gpu.write(mapped, &[7u8; 4096]).unwrap();
+    recorder.on_host_alloc(0x7000_0000, 4096);
+    // Asking for the device address of a pointer inside the allocation maps all of it
+    recorder.on_host_device_pointer(0x7000_0010, mapped + 0x10);
+    assert!(try_capture(&mut recorder, &mut gpu, function, &args));
+    let dir = recorder.dir().to_path_buf();
+    let (store, _) = Store::open(&dir).unwrap();
+    let launch = &store.launches().unwrap()[0];
+    let bases: Vec<_> = launch.regions.iter().map(|r| (r.addr, r.size)).collect();
+    assert!(bases.contains(&(mapped, 4096)), "{bases:x?}");
+    assert!(bases.contains(&(data, 64)));
+    recorder.on_host_free(0x7000_0000);
+    assert!(try_capture(&mut recorder, &mut gpu, function, &args));
+    let launches = store.launches().unwrap();
+    assert!(launches[1].regions.iter().all(|r| r.addr != mapped));
+}
+
+#[test]
+fn unreadable_allocation_is_left_out() {
+    let (mut recorder, mut gpu, function, data, args, _) = scale_on("unreadable", 64);
+    // Freed behind the recorder's back, e.g. by destroying its context
+    recorder.on_alloc(0x6000_0000, 1 << 20);
+    assert!(try_capture(&mut recorder, &mut gpu, function, &args));
+    let dir = recorder.dir().to_path_buf();
+    let (store, _) = Store::open(&dir).unwrap();
+    let launch = &store.launches().unwrap()[0];
+    assert_eq!(launch.regions.len(), 1);
+    assert_eq!(launch.regions[0].addr, data);
+    assert!(launch.regions.iter().all(|r| r.error.is_none()));
+    let errors = std::fs::read_to_string(dir.join("errors.log")).unwrap();
+    assert!(errors.contains("0x60000000"), "{errors}");
+}
+
+#[test]
+fn texture_bound_to_null_is_unbound() {
+    let (mut recorder, mut gpu, function, data, args, module) = scale_on("tex_null", 64);
+    recorder.on_texture(500, module, "tex");
+    recorder.on_texture_address(500, data, 64);
+    recorder.on_texture_address(500, 0, 0);
+    assert!(try_capture(&mut recorder, &mut gpu, function, &args));
+    let dir = recorder.dir().to_path_buf();
+    let (store, _) = Store::open(&dir).unwrap();
+    assert!(store.launches().unwrap()[0].textures.is_empty());
+}
+
+#[test]
+fn context_destroy_forgets_everything() {
+    let (mut recorder, mut gpu, function, _, args, _) = scale_on("ctx_destroy", 64);
+    recorder.on_context_destroy();
+    // The function belonged to the destroyed context
+    assert!(!try_capture(&mut recorder, &mut gpu, function, &args));
+}
+
+#[test]
+fn parameter_layout_comes_from_module_ptx() {
+    let dir = temp_dir("param_layout");
+    let mut recorder = Recorder::new(settings(&dir), 4, "test".into()).unwrap();
+    let ptx = b".version 4.1\n.target sm_50\n.address_size 32\n\
+.visible .entry copy(\n.param .u32 copy_param_0,\n.param .u16 copy_param_1,\n.param .u32 copy_param_2\n)\n{\nret;\n}\n\0";
+    recorder.on_module_ptx(7, ptx);
+    recorder.on_function(70, 7, "copy");
+    recorder.on_function(71, 7, "not_in_ptx");
+    let layout: Vec<_> = recorder
+        .param_layout(70)
+        .unwrap()
+        .iter()
+        .map(|slot| (slot.offset, slot.size))
+        .collect();
+    assert_eq!(layout, [(0, 4), (4, 2), (8, 4)]);
+    assert!(recorder.param_layout(71).is_none());
+    recorder.on_module_unload(7);
+    assert!(recorder.param_layout(70).is_none());
 }
 
 #[test]

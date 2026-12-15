@@ -349,6 +349,51 @@ impl Driver for Cuda {
         }
     }
 
+    fn launch_with_kernel_params(
+        &mut self,
+        function: u64,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        args: &[u8],
+        layout: &[kernel_replay::ptx_params::ParamSlot],
+    ) -> Result<(), String> {
+        let mut buffer = vec![0u64; args.len().div_ceil(8).max(1)];
+        unsafe {
+            ptr::copy_nonoverlapping(args.as_ptr(), buffer.as_mut_ptr().cast::<u8>(), args.len())
+        };
+        let base = buffer.as_mut_ptr().cast::<u8>();
+        let mut params = layout
+            .iter()
+            .map(|slot| {
+                if (slot.offset + slot.size) as usize > args.len() {
+                    return Err(format!(
+                        "parameter at {} of {} bytes is past the {} recorded bytes",
+                        slot.offset,
+                        slot.size,
+                        args.len()
+                    ));
+                }
+                Ok(unsafe { base.add(slot.offset as usize) }.cast::<c_void>())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        unsafe {
+            self.cuLaunchKernel(
+                to_usize(function)? as Handle,
+                grid[0],
+                grid[1],
+                grid[2],
+                block[0],
+                block[1],
+                block[2],
+                shared_mem_bytes,
+                ptr::null_mut(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        }
+    }
+
     fn synchronize(&mut self) -> Result<(), String> {
         unsafe { self.cuCtxSynchronize() }
     }
