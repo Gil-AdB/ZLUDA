@@ -14,5 +14,6 @@
 
 pub mod diff;
 pub mod format;
+pub mod ptx_params;
 pub mod record;
 pub mod replay;

@@ -6,6 +6,7 @@
 //! [`Recorder::post_launch`]. Handles are passed as plain integers.
 
 use crate::format::*;
+use crate::ptx_params::{self, ParamSlot};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -157,6 +158,10 @@ pub struct Recorder {
     pointer_size: u8,
     regions: BTreeMap<u64, LiveRegion>,
     module_hashes: HashMap<u64, String>,
+    /// Packed parameter layouts of the kernels of each module, from its PTX
+    param_layouts: HashMap<u64, HashMap<String, Vec<ParamSlot>>>,
+    /// Pinned host allocations: host address -> (size, device address once mapped)
+    host_allocs: BTreeMap<u64, (u64, Option<u64>)>,
     functions: HashMap<u64, (u64, String)>,
     textures: HashMap<u64, LiveTexture>,
     counters: HashMap<String, KernelCounter>,
@@ -188,6 +193,8 @@ impl Recorder {
             pointer_size,
             regions: BTreeMap::new(),
             module_hashes: HashMap::new(),
+            param_layouts: HashMap::new(),
+            host_allocs: BTreeMap::new(),
             functions: HashMap::new(),
             textures: HashMap::new(),
             counters: HashMap::new(),
@@ -225,6 +232,52 @@ impl Recorder {
         }
     }
 
+    /// Pinned host memory was allocated (`cuMemHostAlloc`, `cuMemAllocHost`)
+    pub fn on_host_alloc(&mut self, host: u64, size: u64) {
+        if host != 0 && size != 0 {
+            self.host_allocs.insert(host, (size, None));
+        }
+    }
+
+    /// The device address of pinned host memory was queried
+    /// (`cuMemHostGetDevicePointer`). From then on kernels can reach the
+    /// memory through that address, so it is tracked like a device allocation.
+    pub fn on_host_device_pointer(&mut self, host: u64, device: u64) {
+        let Some((&base, &mut (size, ref mut mapped))) =
+            self.host_allocs.range_mut(..=host).next_back()
+        else {
+            return;
+        };
+        let offset = host - base;
+        if offset >= size || device < offset {
+            return;
+        }
+        let device_base = device - offset;
+        if *mapped != Some(device_base) {
+            *mapped = Some(device_base);
+            self.on_alloc(device_base, size);
+        }
+    }
+
+    /// Pinned host memory was freed (`cuMemFreeHost`)
+    pub fn on_host_free(&mut self, host: u64) {
+        if let Some((_, Some(device))) = self.host_allocs.remove(&host) {
+            self.on_free(device);
+        }
+    }
+
+    /// A context was destroyed, which frees everything allocated and loaded
+    /// in it. Contexts are not tracked separately, so this forgets all memory,
+    /// modules and textures.
+    pub fn on_context_destroy(&mut self) {
+        self.regions.clear();
+        self.host_allocs.clear();
+        self.module_hashes.clear();
+        self.param_layouts.clear();
+        self.functions.clear();
+        self.textures.clear();
+    }
+
     /// PTX text of a loaded module. Only the first text of a module is kept.
     pub fn on_module_ptx(&mut self, module: u64, ptx: &[u8]) {
         if self.module_hashes.contains_key(&module) {
@@ -235,6 +288,10 @@ impl Recorder {
             Some(end) => &ptx[..end],
             None => ptx,
         };
+        self.param_layouts.insert(
+            module,
+            ptx_params::entry_layouts(&String::from_utf8_lossy(ptx)),
+        );
         match self.store.put_module(ptx) {
             Ok(hash) => {
                 self.module_hashes.insert(module, hash);
@@ -245,6 +302,7 @@ impl Recorder {
 
     pub fn on_module_unload(&mut self, module: u64) {
         self.module_hashes.remove(&module);
+        self.param_layouts.remove(&module);
         self.functions.retain(|_, (m, _)| *m != module);
         self.textures.retain(|_, t| t.module != module);
         self.regions.retain(|_, r| match &r.kind {
@@ -255,6 +313,14 @@ impl Recorder {
 
     pub fn on_function(&mut self, function: u64, module: u64, name: &str) {
         self.functions.insert(function, (module, name.to_string()));
+    }
+
+    /// Where each parameter of `function` goes in a packed parameter buffer,
+    /// as declared in its module's PTX. Lets the owner pack the arguments of
+    /// a launch through `kernelParams`, which carries no sizes.
+    pub fn param_layout(&self, function: u64) -> Option<&[ParamSlot]> {
+        let (module, name) = self.functions.get(&function)?;
+        self.param_layouts.get(module)?.get(name).map(Vec::as_slice)
     }
 
     pub fn on_global(&mut self, module: u64, name: &str, addr: u64, size: u64) {
@@ -282,7 +348,8 @@ impl Recorder {
 
     pub fn on_texture_address(&mut self, texture: u64, addr: u64, bytes: u64) {
         if let Some(t) = self.textures.get_mut(&texture) {
-            t.binding = Some((addr, bytes));
+            // PhysX unbinds a texture by binding it to address 0, size 0
+            t.binding = (addr != 0 && bytes != 0).then_some((addr, bytes));
         }
     }
 
@@ -360,7 +427,7 @@ impl Recorder {
             if !self.unsupported_args_logged {
                 self.unsupported_args_logged = true;
                 self.store.log_error(&format!(
-                    "kernel {kernel} was launched with kernelParams instead of a parameter buffer, such launches are not captured"
+                    "kernel {kernel} was launched with kernelParams and its parameters are not known from PTX, such launches are not captured"
                 ));
             }
             return None;
@@ -431,13 +498,23 @@ impl Recorder {
             .collect::<Vec<_>>();
 
         let mut regions = Vec::with_capacity(selected.len());
-        for (id, (addr, region)) in selected.into_iter().enumerate() {
+        for (addr, region) in selected {
             let (pre, error) = match Self::snapshot(&mut self.store, dev, addr, region.size) {
                 Ok(pre) => (pre, None),
+                // An allocation that can't be read was most likely freed
+                // without the recorder seeing it, leave it out from now on
+                Err(e) if matches!(region.kind, LiveKind::Alloc) => {
+                    self.store.log_error(&format!(
+                        "allocation at {addr:#x} ({} bytes) can't be read, treating it as freed: {e}",
+                        region.size
+                    ));
+                    self.regions.remove(&addr);
+                    continue;
+                }
                 Err(e) => (Vec::new(), Some(e)),
             };
             regions.push(Region {
-                id: id as u32,
+                id: regions.len() as u32,
                 kind: match region.kind {
                     LiveKind::Alloc => RegionKind::Alloc,
                     LiveKind::Global { name, .. } => RegionKind::Global { name },

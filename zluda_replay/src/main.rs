@@ -29,6 +29,10 @@ OPTIONS for run:
     --atol <X>             Absolute tolerance for floats (default: 1e-6)
     --exact                Treat every difference as a mismatch
     --relocate-embedded    Also rewrite pointers stored inside input memory
+    --relocate-align N     With --relocate-embedded, only rewrite values that are
+                           a multiple of N (fewer floats mistaken for pointers)
+    --kernel-params        Pass arguments as kernelParams (one pointer each,
+                           layout from the PTX) instead of a packed buffer
     --json <FILE>          Write a machine readable report
 
 selftest runs a small built-in kernel and checks its output. Run it under
@@ -93,6 +97,8 @@ fn parse_run_args(mut args: impl Iterator<Item = String>) -> Result<RunArgs, Str
             "--atol" => result.options.tolerance.atol = parse(&arg, args.next())?,
             "--exact" => result.options.tolerance = Tolerance::EXACT,
             "--relocate-embedded" => result.options.relocate_embedded = true,
+            "--relocate-align" => result.options.relocate_align = parse(&arg, args.next())?,
+            "--kernel-params" => result.options.kernel_params = true,
             "--json" => result.json = Some(PathBuf::from(parse::<String>(&arg, args.next())?)),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ if capture.is_none() => capture = Some(PathBuf::from(arg)),

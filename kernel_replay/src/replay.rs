@@ -36,6 +36,20 @@ pub trait Driver {
         shared_mem_bytes: u32,
         args: &[u8],
     ) -> Result<(), String>;
+    /// Launch with one pointer per parameter (`kernelParams`) instead of a
+    /// packed buffer, the parameters are at `layout` in `args`
+    fn launch_with_kernel_params(
+        &mut self,
+        function: u64,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        args: &[u8],
+        layout: &[crate::ptx_params::ParamSlot],
+    ) -> Result<(), String> {
+        let _ = layout;
+        self.launch(function, grid, block, shared_mem_bytes, args)
+    }
     fn synchronize(&mut self) -> Result<(), String>;
 }
 
@@ -47,6 +61,13 @@ pub struct Options {
     /// float or integer that happens to equal a recorded address is rewritten
     /// too.
     pub relocate_embedded: bool,
+    /// With `relocate_embedded`, only rewrite words whose value is a multiple
+    /// of this. Real pointers are aligned to their data, small floats that
+    /// look like addresses mostly aren't. 0 and 1 rewrite every candidate.
+    pub relocate_align: u64,
+    /// Launch with `kernelParams` (one pointer per parameter, the layout read
+    /// from the PTX) instead of the packed buffer most recordings use
+    pub kernel_params: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -206,13 +227,38 @@ fn replay_inner(
         regions: launch.regions.iter().collect(),
         new_base: Vec::with_capacity(launch.regions.len()),
     };
-    for region in &launch.regions {
+    // Allocations that were adjacent in the recording are allocated as one
+    // block with the same layout. Programs such as PhysX manage their memory
+    // in blocks of their own and a buffer can span two adjacent allocations.
+    let mut alloc_order = launch
+        .regions
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r.kind, RegionKind::Alloc))
+        .map(|(i, r)| (r.addr, r.size, i))
+        .collect::<Vec<_>>();
+    alloc_order.sort();
+    let mut alloc_base = vec![None; launch.regions.len()];
+    let mut run_start = 0;
+    while run_start < alloc_order.len() {
+        let mut run_end = run_start + 1;
+        while run_end < alloc_order.len()
+            && alloc_order[run_end - 1].0 + alloc_order[run_end - 1].1 == alloc_order[run_end].0
+        {
+            run_end += 1;
+        }
+        let first = alloc_order[run_start].0;
+        let (last_addr, last_size, _) = alloc_order[run_end - 1];
+        let block = driver.alloc(last_addr + last_size - first)?;
+        resources.allocations.push(block);
+        for &(addr, _, index) in &alloc_order[run_start..run_end] {
+            alloc_base[index] = Some(block + (addr - first));
+        }
+        run_start = run_end;
+    }
+    for (index, region) in launch.regions.iter().enumerate() {
         let base = match &region.kind {
-            RegionKind::Alloc => {
-                let addr = driver.alloc(region.size)?;
-                resources.allocations.push(addr);
-                addr
-            }
+            RegionKind::Alloc => alloc_base[index].unwrap(),
             RegionKind::Global { name } => {
                 let (addr, size) = driver.get_global(module, name)?;
                 if size != region.size {
@@ -236,7 +282,7 @@ fn replay_inner(
             let value = read_word(&data, offset, ptr_size);
             if let Some(translated) = map.translate(value) {
                 report.embedded_pointer_candidates += 1;
-                if options.relocate_embedded {
+                if options.relocate_embedded && value % options.relocate_align.max(1) == 0 {
                     write_word(&mut data, offset, ptr_size, translated);
                 }
             }
@@ -258,6 +304,10 @@ fn replay_inner(
     }
 
     for texture in &launch.textures {
+        // Unbound (address 0, size 0), recorded as bound by older recorders
+        if texture.addr == 0 && texture.bytes == 0 {
+            continue;
+        }
         let base = texture
             .region
             .and_then(|id| map.base_of(id))
@@ -279,13 +329,28 @@ fn replay_inner(
     }
 
     let function = driver.get_function(module, &launch.kernel)?;
-    driver.launch(
-        function,
-        launch.grid,
-        launch.block,
-        launch.shared_mem_bytes,
-        &args,
-    )?;
+    if options.kernel_params {
+        let layouts = crate::ptx_params::entry_layouts(&String::from_utf8_lossy(&ptx));
+        let layout = layouts
+            .get(&launch.kernel)
+            .ok_or_else(|| format!("no parameter list for {} in its PTX", launch.kernel))?;
+        driver.launch_with_kernel_params(
+            function,
+            launch.grid,
+            launch.block,
+            launch.shared_mem_bytes,
+            &args,
+            layout,
+        )?;
+    } else {
+        driver.launch(
+            function,
+            launch.grid,
+            launch.block,
+            launch.shared_mem_bytes,
+            &args,
+        )?;
+    }
     driver.synchronize()?;
 
     report.no_recorded_output = !launch.regions.iter().any(|r| r.is_output());

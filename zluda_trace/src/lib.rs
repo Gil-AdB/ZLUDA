@@ -930,6 +930,12 @@ cuda_function_declarations!(
             cuModuleGetTexRef,
             cuMemAlloc_v2,
             cuMemFree_v2,
+            cuMemHostAlloc,
+            cuMemAllocHost_v2,
+            cuMemHostGetDevicePointer_v2,
+            cuMemFreeHost,
+            cuCtxDestroy_v2,
+            cuCtxDetach,
             cuTexRefSetAddress_v2,
             cuTexRefSetFormat,
             cuTexRefSetFlags,
@@ -1631,6 +1637,81 @@ pub(crate) fn cuMemFree_v2_Post(
     if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
         recorder.on_free(dptr.0 as u64);
     }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuMemHostAlloc_Post(
+    pp: *mut *mut ::core::ffi::c_void,
+    bytesize: usize,
+    _flags: ::core::ffi::c_uint,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(()), false) = (&mut state.recorder, result, pp.is_null()) {
+        recorder.on_host_alloc(unsafe { *pp } as usize as u64, bytesize as u64);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuMemAllocHost_v2_Post(
+    pp: *mut *mut ::core::ffi::c_void,
+    bytesize: usize,
+    state: &mut trace::StateTracker,
+    fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    cuMemHostAlloc_Post(pp, bytesize, 0, state, fn_logger, result)
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuMemHostGetDevicePointer_v2_Post(
+    pdptr: *mut CUdeviceptr,
+    p: *mut ::core::ffi::c_void,
+    _flags: ::core::ffi::c_uint,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(()), false) = (&mut state.recorder, result, pdptr.is_null()) {
+        recorder.on_host_device_pointer(p as usize as u64, unsafe { (*pdptr).0 } as u64);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuMemFreeHost_Post(
+    p: *mut ::core::ffi::c_void,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
+        recorder.on_host_free(p as usize as u64);
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn cuCtxDestroy_v2_Post(
+    _ctx: CUcontext,
+    state: &mut trace::StateTracker,
+    _fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
+        recorder.on_context_destroy();
+    }
+}
+
+// cuCtxDetach destroys the context when its usage count drops to zero, which
+// can't be seen from here. Old PhysX calls it once per context it created.
+#[allow(non_snake_case)]
+pub(crate) fn cuCtxDetach_Post(
+    ctx: CUcontext,
+    state: &mut trace::StateTracker,
+    fn_logger: &mut FnCallLog,
+    result: CUresult,
+) {
+    cuCtxDestroy_v2_Post(ctx, state, fn_logger, result)
 }
 
 #[allow(non_snake_case)]
