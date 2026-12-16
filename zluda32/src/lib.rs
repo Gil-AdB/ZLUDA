@@ -8,13 +8,16 @@ use rkyv::rend::u32_le;
 use rkyv::{Archive, Deserialize, Portable, Serialize};
 use rustc_hash::FxHashMap;
 use std::alloc::Layout;
+use std::ffi::c_void;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
-use std::{cell::RefCell, ffi::c_void, ptr};
 use zluda_common::{CodeLibraryRef, CodeModuleRef};
 use zluda_server_common::*;
 
+mod context;
 mod ipc;
+
+use context::{ContextStack, Contexts, Resource};
 
 macro_rules! not_implemented {
     ($($abi:literal fn $fn_name:ident( $($arg_id:ident : $arg_type:ty),* ) -> $ret_type:ty;)*) => {
@@ -118,58 +121,10 @@ thread_local! {
     pub(crate) static CONTEXT_STACK: ContextStack = ContextStack::new();
 }
 
-struct ContextStack(RefCell<Vec<(CUcontext, CUdevice)>>);
-
-impl ContextStack {
-    fn new() -> Self {
-        ContextStack(RefCell::new(Vec::new()))
-    }
-
-    fn push(&self, ctx: CUcontext, dev: CUdevice) {
-        self.0.borrow_mut().push((ctx, dev));
-    }
-
-    fn unwrap(&self, ctx: CUcontext) -> Result<CUcontext, CUerror> {
-        if ctx.0.is_null() {
-            let stack = self.0.borrow();
-            stack
-                .last()
-                .map(|(ctx, _)| *ctx)
-                .ok_or(CUerror::INVALID_VALUE)
-        } else {
-            Ok(ctx)
-        }
-    }
-
-    fn current(&self) -> (CUcontext, CUdevice) {
-        self.0
-            .borrow()
-            .last()
-            .copied()
-            .unwrap_or((CUcontext(ptr::null_mut()), 0))
-    }
-}
-
 struct GlobalState {
     server: ipc::Server,
     function_args: FxHashMap<CUfunction, Vec<FunctionArgInfo>>,
-    next_context: u32,
-    context_state: FxHashMap<
-        cuda_types::cuda::CUcontext,
-        FxHashMap<
-            usize,
-            (
-                usize,
-                Option<
-                    extern "system" fn(
-                        cuda_types::cuda::CUcontext,
-                        *mut std::ffi::c_void,
-                        *mut std::ffi::c_void,
-                    ),
-                >,
-            ),
-        >,
-    >,
+    contexts: Contexts,
 }
 
 impl GlobalState {
@@ -179,8 +134,7 @@ impl GlobalState {
             Ok(Mutex::new(GlobalState {
                 function_args: FxHashMap::default(),
                 server: unsafe { ipc::Server::start() }?,
-                next_context: 1024 * 1024,
-                context_state: FxHashMap::default(),
+                contexts: Contexts::new(),
             }))
         })
         .as_ref()
@@ -219,6 +173,65 @@ impl GlobalState {
         let mut state = Self::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
         state.server.remote_call_framed_out(opcode, data)
     }
+
+    /// Creates a resource and records it as a part of the current context
+    fn create_resource(
+        create: impl FnOnce(&mut ipc::Server) -> Result<Resource, CUerror>,
+    ) -> Result<(), CUerror> {
+        let (ctx, _) = CONTEXT_STACK.with(|s| s.current());
+        let mut state = Self::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
+        state.contexts.check_usable(ctx)?;
+        let resource = create(&mut state.server)?;
+        state.contexts.add_resource(ctx, resource);
+        Ok(())
+    }
+
+    fn destroy_resource(resource: Resource) -> Result<(), CUerror> {
+        let mut state = Self::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
+        if !state.contexts.remove_resource(resource) {
+            return Err(CUerror::INVALID_VALUE);
+        }
+        state.release(resource)
+    }
+
+    fn release(&mut self, resource: Resource) -> Result<(), CUerror> {
+        match resource {
+            Resource::Event(event) => {
+                self.server.remote_call_zero_copy::<cuEventDestroy_v2Out>(
+                    Opcode::cuEventDestroy_v2,
+                    cuEventDestroy_v2In {
+                        hEvent: u32_le::from_native(event),
+                    },
+                )?;
+            }
+            Resource::Stream(stream) => {
+                self.server.remote_call_zero_copy::<cuStreamDestroy_v2Out>(
+                    Opcode::cuStreamDestroy_v2,
+                    cuStreamDestroy_v2In {
+                        hStream: u32_le::from_native(stream),
+                    },
+                )?;
+            }
+            Resource::Module(module) => {
+                self.server.remote_call_zero_copy::<cuModuleUnloadOut>(
+                    Opcode::cuModuleUnload,
+                    cuModuleUnloadIn {
+                        hmod: u32_le::from_native(module),
+                    },
+                )?;
+            }
+            Resource::Memory(dptr) => {
+                self.server.remote_call_zero_copy::<cuMemFree_v2Out>(
+                    Opcode::cuMemFree_v2,
+                    cuMemFree_v2In {
+                        dptr: u32_le::from_native(dptr),
+                    },
+                )?;
+            }
+            Resource::HostMemory(ptr) => unsafe { libc::free(ptr as *mut _) },
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn cu_init(flags: u32) -> Result<(), CUerror> {
@@ -243,10 +256,7 @@ pub(crate) fn cu_ctx_create_v2(
     let cu_ctx: CUcontext;
     {
         let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
-        state.next_context = state.next_context.wrapping_add(1);
-        let new_ctx = CUcontext(state.next_context as *mut _);
-        state.context_state.insert(new_ctx, FxHashMap::default());
-        cu_ctx = new_ctx;
+        cu_ctx = state.contexts.create();
     }
     CONTEXT_STACK.with(|stack| {
         stack.push(cu_ctx, dev);
@@ -256,16 +266,8 @@ pub(crate) fn cu_ctx_create_v2(
 }
 
 pub(crate) fn cu_ctx_detach(ctx: CUcontext) -> Result<(), CUerror> {
-    let ctx_storage = {
-        let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
-        state.context_state.remove(&ctx).ok_or(CUerror::UNKNOWN)?
-    };
-    for (key, (value, dtor_cb)) in ctx_storage {
-        if let Some(dtor_cb) = dtor_cb {
-            dtor_cb(ctx, key as _, value as _);
-        }
-    }
-    Ok(())
+    // We don't support cuCtxAttach, so this is always the last reference
+    cu_ctx_destroy_v2(ctx)
 }
 
 pub(crate) fn cu_ctx_get_api_version(
@@ -293,10 +295,7 @@ pub(crate) fn cu_ctx_get_current(pctx: *mut CUcontext) -> Result<(), CUerror> {
 }
 
 pub(crate) fn cu_ctx_set_current(ctx: CUcontext) -> Result<(), CUerror> {
-    if ctx.0.is_null() {
-        return Err(CUerror::NOT_SUPPORTED);
-    }
-    CONTEXT_STACK.with(|s| s.push(ctx, 0));
+    CONTEXT_STACK.with(|s| s.set_current(ctx));
     Ok(())
 }
 
@@ -448,24 +447,20 @@ pub(crate) fn cu_event_create(
     flags: ::core::ffi::c_uint,
 ) -> Result<(), CUerror> {
     let result = unsafe { result.as_mut() }.ok_or(CUerror::INVALID_VALUE)?;
-    *result = CudaEncode::decode(
-        GlobalState::remote_call_zero_copy::<cuEventCreateOut>(
-            Opcode::cuEventCreate,
-            cuEventCreateIn { Flags: flags },
-        )?
-        .phEvent,
-    );
-    Ok(())
+    GlobalState::create_resource(|server| {
+        let event = server
+            .remote_call_zero_copy::<cuEventCreateOut>(
+                Opcode::cuEventCreate,
+                cuEventCreateIn { Flags: flags },
+            )?
+            .phEvent;
+        *result = CudaEncode::decode(event);
+        Ok(Resource::Event(event.to_native()))
+    })
 }
 
 pub(crate) fn cu_event_destroy_v2(event: CUevent) -> Result<(), CUerror> {
-    GlobalState::remote_call_zero_copy::<cuEventDestroy_v2Out>(
-        Opcode::cuEventDestroy_v2,
-        cuEventDestroy_v2In {
-            hEvent: CudaEncode::encode(event),
-        },
-    )?;
-    Ok(())
+    GlobalState::destroy_resource(Resource::Event(event as u32))
 }
 
 static EXPORT_TABLE: ::dark_api::cuda::CudaDarkApiGlobalTable =
@@ -559,26 +554,22 @@ pub(crate) fn cu_launch_kernel(
 
 pub(crate) fn cu_mem_alloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> Result<(), CUerror> {
     let dptr = unsafe { dptr.as_mut() }.ok_or(CUerror::INVALID_VALUE)?;
-    *dptr = CudaEncode::decode(
-        GlobalState::remote_call_zero_copy::<cuMemAlloc_v2Out>(
-            Opcode::cuMemAlloc_v2,
-            cuMemAlloc_v2In {
-                bytesize: u32_le::from_native(bytesize as u32),
-            },
-        )?
-        .dptr,
-    );
-    Ok(())
+    GlobalState::create_resource(|server| {
+        let allocation = server
+            .remote_call_zero_copy::<cuMemAlloc_v2Out>(
+                Opcode::cuMemAlloc_v2,
+                cuMemAlloc_v2In {
+                    bytesize: u32_le::from_native(bytesize as u32),
+                },
+            )?
+            .dptr;
+        *dptr = CudaEncode::decode(allocation);
+        Ok(Resource::Memory(allocation.to_native()))
+    })
 }
 
 pub(crate) fn cu_mem_free_v2(dptr: CUdeviceptr) -> Result<(), CUerror> {
-    GlobalState::remote_call_zero_copy::<cuMemFree_v2Out>(
-        Opcode::cuMemFree_v2,
-        cuMemFree_v2In {
-            dptr: CudaEncode::encode(dptr),
-        },
-    )?;
-    Ok(())
+    GlobalState::destroy_resource(Resource::Memory(dptr.0 as u32))
 }
 
 pub(crate) fn cu_mem_get_address_range_v2(
@@ -605,16 +596,21 @@ pub(crate) fn cu_mem_host_alloc(
     _flags: ::core::ffi::c_uint,
 ) -> Result<(), CUerror> {
     let result = unsafe { result.as_mut() }.ok_or(CUerror::INVALID_VALUE)?;
-    *result = unsafe { libc::calloc(1, bytesize) };
-    Ok(())
+    GlobalState::create_resource(|_| {
+        let ptr = unsafe { libc::calloc(1, bytesize) };
+        if ptr.is_null() {
+            return Err(CUerror::OUT_OF_MEMORY);
+        }
+        *result = ptr;
+        Ok(Resource::HostMemory(ptr as usize))
+    })
 }
 
 pub(crate) fn cu_mem_free_host(p: *mut ::core::ffi::c_void) -> Result<(), CUerror> {
     if p.is_null() {
         return Ok(());
     }
-    unsafe { libc::free(p) };
-    Ok(())
+    GlobalState::destroy_resource(Resource::HostMemory(p as usize))
 }
 
 pub(crate) fn cu_memcpy_dto_d_v2(
@@ -810,24 +806,20 @@ pub(crate) fn cu_stream_create(
     flags: ::core::ffi::c_uint,
 ) -> Result<(), CUerror> {
     let result = unsafe { result.as_mut() }.ok_or(CUerror::INVALID_VALUE)?;
-    *result = CudaEncode::decode(
-        GlobalState::remote_call_zero_copy::<cuStreamCreateOut>(
-            Opcode::cuStreamCreate,
-            cuStreamCreateIn { Flags: flags },
-        )?
-        .phStream,
-    );
-    Ok(())
+    GlobalState::create_resource(|server| {
+        let stream = server
+            .remote_call_zero_copy::<cuStreamCreateOut>(
+                Opcode::cuStreamCreate,
+                cuStreamCreateIn { Flags: flags },
+            )?
+            .phStream;
+        *result = CudaEncode::decode(stream);
+        Ok(Resource::Stream(stream.to_native()))
+    })
 }
 
 pub(crate) fn cu_stream_destroy_v2(stream: CUstream) -> Result<(), CUerror> {
-    GlobalState::remote_call_zero_copy::<cuStreamDestroy_v2Out>(
-        Opcode::cuStreamDestroy_v2,
-        cuStreamDestroy_v2In {
-            hStream: CudaEncode::encode(stream),
-        },
-    )?;
-    Ok(())
+    GlobalState::destroy_resource(Resource::Stream(stream.0 as u32))
 }
 
 pub(crate) fn cu_tex_ref_set_address_mode(
@@ -989,17 +981,18 @@ pub(crate) unsafe fn cu_module_load_data(
     if last_module.last() != Some(&0) {
         last_module.to_mut().push(0);
     }
-    *result = CUmodule(
-        GlobalState::remote_call_framed_in::<cuModuleLoadDataOut>(
-            Opcode::cuModuleLoadData,
-            cuModuleLoadDataIn {
-                image: last_module.into_owned(),
-            },
-        )?
-        .module
-        .to_native() as _,
-    );
-    Ok(())
+    GlobalState::create_resource(|server| {
+        let module = server
+            .remote_call_framed_in::<cuModuleLoadDataOut>(
+                Opcode::cuModuleLoadData,
+                cuModuleLoadDataIn {
+                    image: last_module.into_owned(),
+                },
+            )?
+            .module;
+        *result = CudaEncode::decode(module);
+        Ok(Resource::Module(module.to_native()))
+    })
 }
 
 pub(crate) unsafe fn cu_module_load_data_ex(
@@ -1033,19 +1026,37 @@ pub(crate) fn cu_func_get_attribute(
 }
 
 pub(crate) fn cu_module_unload(hmod: cuda_types::cuda::CUmodule) -> Result<(), CUerror> {
-    GlobalState::remote_call_zero_copy::<cuModuleUnloadOut>(
-        Opcode::cuModuleUnload,
-        cuModuleUnloadIn {
-            hmod: CudaEncode::encode(hmod),
-        },
-    )?;
-    Ok(())
+    GlobalState::destroy_resource(Resource::Module(hmod.0 as u32))
 }
 
 pub(crate) fn cu_ctx_destroy_v2(ctx: cuda_types::cuda::CUcontext) -> Result<(), CUerror> {
-    let mut global_state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
-    global_state.context_state.remove(&ctx);
-    // TODO: keep track of which allocations are on which context
+    let storage = {
+        let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
+        std::mem::take(&mut state.contexts.get_mut(ctx)?.storage)
+    };
+    // The callbacks are allowed to use CUDA, so the state can't be locked
+    // and the context still has to be there
+    for (key, (value, dtor_cb)) in storage {
+        if let Some(dtor_cb) = dtor_cb {
+            dtor_cb(ctx, key as _, value as _);
+        }
+    }
+    {
+        let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
+        let resources = state.contexts.remove(ctx)?;
+        if !resources.is_empty() {
+            // The GPU might still be using them. If this or any release fails there
+            // is nothing the application could do about it: the context is gone
+            let _ = state.server.remote_call_zero_copy::<cuCtxSynchronizeOut>(
+                Opcode::cuCtxSynchronize,
+                cuCtxSynchronizeIn {},
+            );
+        }
+        for resource in resources {
+            let _ = state.release(resource);
+        }
+    }
+    CONTEXT_STACK.with(|s| s.pop_if_current(ctx));
     Ok(())
 }
 
@@ -1211,10 +1222,7 @@ impl CudaDarkApi for DarkApi32 {
         }
         let cu_ctx = CONTEXT_STACK.with(|s| s.unwrap(cu_ctx))?;
         let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
-        let ctx_storage = state
-            .context_state
-            .get_mut(&cu_ctx)
-            .ok_or(CUerror::INVALID_VALUE)?;
+        let ctx_storage = &mut state.contexts.get_mut(cu_ctx)?.storage;
         ctx_storage.insert(key as _, (value as _, _dtor_cb));
         Ok(())
     }
@@ -1228,10 +1236,7 @@ impl CudaDarkApi for DarkApi32 {
         }
         let cu_ctx = CONTEXT_STACK.with(|s| s.unwrap(cu_ctx))?;
         let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
-        let ctx_storage = state
-            .context_state
-            .get_mut(&cu_ctx)
-            .ok_or(CUerror::INVALID_VALUE)?;
+        let ctx_storage = &mut state.contexts.get_mut(cu_ctx)?.storage;
         let key = key as usize;
         ctx_storage.remove(&key);
         Ok(())
@@ -1249,10 +1254,7 @@ impl CudaDarkApi for DarkApi32 {
         let stored_value = {
             let cu_ctx = CONTEXT_STACK.with(|s| s.unwrap(cu_ctx))?;
             let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
-            let ctx_storage = state
-                .context_state
-                .get_mut(&cu_ctx)
-                .ok_or(CUerror::INVALID_VALUE)?;
+            let ctx_storage = &mut state.contexts.get_mut(cu_ctx)?.storage;
             let key = key as usize;
             ctx_storage.get(&key).ok_or(CUerror::INVALID_VALUE)?.0
         };
