@@ -11,10 +11,15 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
 use zluda_server_common::{Opcode, Serializer};
 
+/// How long to wait for a reply before also checking if the server still runs
+const REPLY_FAST_PATH_MS: u32 = 100;
+
 pub(crate) struct Server {
     local: zluda_server_common::Endpoint,
     remote: zluda_server_common::Endpoint,
-    _child: Child,
+    child: Child,
+    // The server exited or can't be reached, there will be no more replies
+    lost: bool,
     arena: stumpalo::Arena,
 }
 
@@ -56,13 +61,32 @@ impl Server {
             (Err(e), None) => return Err(e.into()),
         };
         zluda_windows::kill_child_on_process_exit(HANDLE(child.as_handle().as_raw_handle()))?;
+        wait_for_reply(*local.event, process_handle(&child))?;
         read_git_version(&local)?;
         let arena = stumpalo::Arena::new();
         Ok(Server {
             local,
             remote,
-            _child: child,
+            child,
+            lost: false,
             arena,
+        })
+    }
+
+    /// Passes the request in the shared memory to the server and waits for the reply.
+    /// Fails if the server exits without replying
+    fn call(&mut self) -> Result<(), CUerror> {
+        if self.lost {
+            return Err(CUerror::UNKNOWN);
+        }
+        let result = signal_and_wait_for_reply(
+            *self.remote.event,
+            *self.local.event,
+            process_handle(&self.child),
+        );
+        result.map_err(|_| {
+            self.lost = true;
+            CUerror::UNKNOWN
         })
     }
 
@@ -73,7 +97,7 @@ impl Server {
     ) -> Result<Out, CUerror> {
         self.remote.shared_memory.write_header(opcode as u32);
         self.remote.shared_memory.write_body(&data);
-        unsafe { SignalObjectAndWait(*self.remote.event, *self.local.event, INFINITE, false) };
+        self.call()?;
         let return_value = self.local.shared_memory.read_header();
         match NonZeroU32::new(return_value) {
             None => Ok(()),
@@ -98,7 +122,7 @@ impl Server {
             old_shmem.write_header(u32::MAX);
             old_shmem.write_buffer(self.remote.shared_memory.name.as_bytes());
         }
-        unsafe { SignalObjectAndWait(*self.remote.event, *self.local.event, INFINITE, false) };
+        self.call()?;
         let return_value = self.local.shared_memory.read_header();
         match NonZeroU32::new(return_value) {
             None => Ok(()),
@@ -117,7 +141,7 @@ impl Server {
     {
         self.remote.shared_memory.write_header(opcode as u32);
         self.remote.shared_memory.write_body(&data);
-        unsafe { SignalObjectAndWait(*self.remote.event, *self.local.event, INFINITE, false) };
+        self.call()?;
         let mut return_value = self.local.shared_memory.read_header();
         if return_value == u32::MAX {
             let new_shmem_name = unsafe {
@@ -137,8 +161,31 @@ impl Server {
     }
 }
 
+fn process_handle(child: &Child) -> HANDLE {
+    HANDLE(child.as_raw_handle())
+}
+
+/// The common case, a quick reply, takes a single system call. Only when there is
+/// no reply for a while do we start watching the server process, too
+fn signal_and_wait_for_reply(request: HANDLE, reply: HANDLE, server: HANDLE) -> Result<(), Error> {
+    match unsafe { SignalObjectAndWait(request, reply, REPLY_FAST_PATH_MS, false) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => wait_for_reply(reply, server),
+        _ => Err(Error::from_thread()),
+    }
+}
+
+fn wait_for_reply(reply: HANDLE, server: HANDLE) -> Result<(), Error> {
+    // If both are signaled this returns the first one: a reply sent just before
+    // the server exited still counts
+    match unsafe { WaitForMultipleObjects(&[reply, server], false, INFINITE) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_FAILED => Err(Error::from_thread()),
+        _ => Err(Error::new(E_FAIL, "zluda64_server exited unexpectedly")),
+    }
+}
+
 fn read_git_version(local: &zluda_server_common::Endpoint) -> Result<(), Error> {
-    unsafe { WaitForSingleObject(*local.event, INFINITE) };
     let opcode = local.shared_memory.read_header();
     if opcode != Opcode::Startup as u32 {
         return Err(Error::empty());
@@ -152,4 +199,84 @@ fn read_git_version(local: &zluda_server_common::Endpoint) -> Result<(), Error> 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::Duration;
+    use windows::core::Owned;
+
+    fn event() -> Owned<HANDLE> {
+        unsafe { Owned::new(CreateEventA(None, false, false, None).unwrap()) }
+    }
+
+    fn running_process() -> Child {
+        // Waits for input that never comes
+        Command::new("cmd.exe")
+            .arg("/c")
+            .arg("pause")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn exited_process() -> Child {
+        let mut child = Command::new("cmd.exe")
+            .args(["/c", "exit"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        child
+    }
+
+    #[test]
+    fn returns_quick_reply() {
+        let (request, reply) = (event(), event());
+        let mut server = running_process();
+        unsafe { SetEvent(*reply) }.unwrap();
+        assert!(signal_and_wait_for_reply(*request, *reply, process_handle(&server)).is_ok());
+        // The request was signaled
+        assert_eq!(unsafe { WaitForSingleObject(*request, 0) }, WAIT_OBJECT_0);
+        server.kill().unwrap();
+    }
+
+    #[test]
+    fn returns_reply_slower_than_the_fast_path() {
+        let (request, reply) = (event(), event());
+        let mut server = running_process();
+        let reply_address = reply.0 as usize;
+        let replier = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(3 * REPLY_FAST_PATH_MS as u64));
+            unsafe { SetEvent(HANDLE(reply_address as _)) }.unwrap();
+        });
+        assert!(signal_and_wait_for_reply(*request, *reply, process_handle(&server)).is_ok());
+        replier.join().unwrap();
+        server.kill().unwrap();
+    }
+
+    #[test]
+    fn fails_if_server_exits_during_call() {
+        let (request, reply) = (event(), event());
+        let mut server = running_process();
+        let server_handle = server.as_handle().try_clone_to_owned().unwrap();
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(3 * REPLY_FAST_PATH_MS as u64));
+            server.kill().unwrap();
+        });
+        let server_handle_raw = HANDLE(server_handle.as_raw_handle());
+        assert!(signal_and_wait_for_reply(*request, *reply, server_handle_raw).is_err());
+        killer.join().unwrap();
+    }
+
+    #[test]
+    fn reply_sent_before_server_exit_counts() {
+        let reply = event();
+        let server = exited_process();
+        unsafe { SetEvent(*reply) }.unwrap();
+        assert!(wait_for_reply(*reply, process_handle(&server)).is_ok());
+        assert!(wait_for_reply(*reply, process_handle(&server)).is_err());
+    }
 }
