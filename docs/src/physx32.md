@@ -30,6 +30,15 @@ Install the latest [NVIDIA PhysX System Software](https://www.nvidia.com/en-us/d
   * Copy `nvapi.dll` and `nvcuda.dll` from the `32` directory to `C:\Windows\SysWOW64` (requires Administrator permissions)
   * Set the `ZLUDA64_PATH` environment variable to the ZLUDA directory (it must contain `zluda64_server.exe`)
 
+## Outdated PhysX in games
+
+Many games ship PhysX files that only contain GPU code for NVIDIA GPUs from before 2013. ZLUDA can't run that code.
+NVIDIA PhysX System Software contains newer builds of those files for some of the games. If you start a game with the ZLUDA launcher, ZLUDA checks the game's own files and, if they are outdated, loads the newer ones from NVIDIA PhysX System Software. ZLUDA does not contain any PhysX files and does not modify the game. If there is no newer build for a game, the game's own files are used.
+
+This does not happen if you use the system-wide install.
+
+To always use the files that came with the game, set the `ZLUDA_KEEP_BUNDLED_PHYSX` environment variable to `1`.
+
 ## Troubleshooting
 
 Start by running ZLUDA with a simple PhysX application. Two good choices are:

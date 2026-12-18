@@ -24,7 +24,9 @@ use windows::Win32::System::Threading::{
 };
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::Foundation::NO_ERROR;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LoadLibraryW};
+
+mod physx;
 
 static mut DETOUR_DROP: Option<DetourDetachGuard> = None;
 static mut DETOUR_PATHS: Option<DetourPaths> = None;
@@ -130,6 +132,27 @@ unsafe extern "system" fn ZludaLoadLibraryW_NoRedirect(lpLibFileName: LPCWSTR) -
     handle.cast()
 }
 
+/// Loads NVIDIA's rebuilt copy of an outdated PhysX DLL, see physx.rs. None
+/// if the DLL is not one, or if the caller won't run its code
+/// (DONT_RESOLVE_DLL_REFERENCES arrives as IMAGE_FILE_EXECUTABLE_IMAGE in the
+/// characteristics; data file loads don't reach LdrLoadDll)
+unsafe fn load_physx_replacement(
+    dll_characteristics: *const u32,
+    dll_name: *const UNICODE_STRING,
+) -> Option<HMODULE> {
+    const IMAGE_FILE_EXECUTABLE_IMAGE: u32 = 2;
+    if dll_name.is_null()
+        || (*dll_name).Buffer.0.is_null()
+        || (!dll_characteristics.is_null()
+            && *dll_characteristics & IMAGE_FILE_EXECUTABLE_IMAGE != 0)
+    {
+        return None;
+    }
+    let name =
+        std::slice::from_raw_parts::<u16>((*dll_name).Buffer.0, (*dll_name).Length as usize / 2);
+    physx::load_replacement(name, LoadLibraryW, LoadLibraryExW)
+}
+
 #[allow(non_snake_case)]
 unsafe extern "system" fn ZludaLdrLoadDll(
     mut dll_path_arg: LPCWSTR,
@@ -137,6 +160,10 @@ unsafe extern "system" fn ZludaLdrLoadDll(
     mut dll_name: *const UNICODE_STRING,
     dll_handle: *mut detours_sys::PVOID,
 ) -> NTSTATUS {
+    if let Some(module) = load_physx_replacement(dll_characteristics, dll_name) {
+        *dll_handle = module.cast();
+        return NTSTATUS(0);
+    }
     let dll_path_slice =
         std::slice::from_raw_parts::<u16>((*dll_name).Buffer.0, (*dll_name).Length as usize / 2);
     #[allow(static_mut_refs)]

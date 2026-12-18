@@ -5451,7 +5451,7 @@ name = "zluda_replay"
 version = "0.0.0"
 dependencies = [
  "kernel_replay",
- "libloading",
+ "libloading 0.8.6",
  "ptx_parser",
  "serde",
  "serde_json",
