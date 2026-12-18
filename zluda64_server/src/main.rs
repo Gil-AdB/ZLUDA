@@ -340,6 +340,84 @@ impl State {
     }
 }
 
+/// `ZLUDA_32BIT_SYNC`, for finding ordering bugs: a comma separated list of
+/// * `all`: wait for the GPU to go idle before every call
+/// * `htod`: wait for every asynchronous upload before answering
+/// * `launch`, `copy`, `event`, `alloc`: wait for the GPU to go idle before
+///   kernel launches; copies and memsets; event and stream calls; allocations
+/// * `nocopy`: don't wait before copies and memsets
+///
+/// Waiting before copies is the default: on Windows the AMD driver doesn't
+/// keep copies in order with the kernels queued before them, which corrupts
+/// PhysX simulations (Batman: Arkham Origins cloth)
+struct SyncSettings {
+    all: bool,
+    htod: bool,
+    launch: bool,
+    copy: bool,
+    event: bool,
+    alloc: bool,
+}
+
+impl SyncSettings {
+    fn get() -> &'static SyncSettings {
+        static SETTINGS: std::sync::OnceLock<SyncSettings> = std::sync::OnceLock::new();
+        SETTINGS.get_or_init(|| {
+            let mut settings = SyncSettings {
+                all: false,
+                htod: false,
+                launch: false,
+                copy: true,
+                event: false,
+                alloc: false,
+            };
+            let text = std::env::var("ZLUDA_32BIT_SYNC").unwrap_or_default();
+            for word in text.split(',').map(str::trim).filter(|w| !w.is_empty() && *w != "0") {
+                match word {
+                    "all" => settings.all = true,
+                    "htod" => settings.htod = true,
+                    "launch" => settings.launch = true,
+                    "copy" => settings.copy = true,
+                    "nocopy" => settings.copy = false,
+                    "event" => settings.event = true,
+                    "alloc" => settings.alloc = true,
+                    _ => eprintln!("zluda64_server: ignoring {word:?} in ZLUDA_32BIT_SYNC"),
+                }
+            }
+            settings.htod |= settings.all;
+            settings
+        })
+    }
+
+    fn before(&self, opcode: Option<Opcode>) -> bool {
+        if self.all {
+            return true;
+        }
+        match opcode {
+            Some(Opcode::cuLaunchKernel) => self.launch,
+            Some(
+                Opcode::cuMemcpyHtoD_v2
+                | Opcode::cuMemcpyHtoDAsync_v2
+                | Opcode::cuMemcpyDtoHAsync_v2
+                | Opcode::cuMemcpyDtoD_v2
+                | Opcode::cuMemcpyDtoDAsync_v2
+                | Opcode::cuMemcpyDtoH_v2
+                | Opcode::cuMemsetD8_v2
+                | Opcode::cuMemsetD32_v2,
+            ) => self.copy,
+            Some(
+                Opcode::cuEventRecord
+                | Opcode::cuEventQuery
+                | Opcode::cuEventSynchronize
+                | Opcode::cuStreamQuery
+                | Opcode::cuStreamSynchronize,
+            ) => self.event,
+            Some(Opcode::cuMemAlloc_v2) => self.alloc,
+            _ => false,
+        }
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let args = std::env::args();
     let mut args = args.skip(1);
@@ -363,8 +441,12 @@ fn main() -> std::io::Result<()> {
     let mut arena = stumpalo::Arena::new();
     write_git_version(&mut remote)?;
     unsafe { WaitForSingleObject(*local.event, INFINITE) };
+    let sync = SyncSettings::get();
     loop {
         let opcode = local.shared_memory.read_header();
+        if sync.before(Opcode::from_repr(opcode)) {
+            unsafe { cuCtxSynchronize() }.ok();
+        }
         if opcode == u32::MAX {
             let new_shmem_name =
                 unsafe { String::from_utf8_unchecked(local.shared_memory.read_buffer().to_vec()) };
@@ -575,6 +657,28 @@ fn main() -> std::io::Result<()> {
                     |input| cu_event_destroy_v2(&mut state, input),
                 );
             }
+            Some(Opcode::cuMemsetD32_v2) => {
+                handle_cuda_function::<cuMemsetD32_v2In, cuMemsetD32_v2Out>(
+                    &mut local,
+                    &mut remote,
+                    |input| cu_memset_d32_v2(&mut state, input),
+                );
+            }
+            Some(Opcode::cuStreamSynchronize) => {
+                handle_cuda_function::<cuStreamSynchronizeIn, cuStreamSynchronizeOut>(
+                    &mut local,
+                    &mut remote,
+                    |input| cu_stream_synchronize(&mut state, input),
+                );
+            }
+            Some(Opcode::cuMemcpyDtoH_v2) => {
+                handle_cuda_function_framed_out::<cuMemcpyDtoH_v2In, cuMemcpyDtoH_v2Out>(
+                    &mut local,
+                    &mut remote,
+                    &mut arena,
+                    |input| cu_memcpy_dtoh_v2(&mut state, input),
+                );
+            }
             Some(Opcode::cuMemsetD8_v2) => {
                 handle_cuda_function::<cuMemsetD8_v2In, cuMemsetD8_v2Out>(
                     &mut local,
@@ -681,6 +785,8 @@ fn cu_module_unload(
     input: &ArchivedcuModuleUnloadIn,
 ) -> Result<cuModuleUnloadOut, CUerror> {
     let hmod = CUmodule(state.handles.remove(input.hmod.to_native())?);
+    // The globals' ranges go back to the allocator, see cu_mem_free_v2
+    unsafe { cuCtxSynchronize() }?;
     if let Some(module) = state.modules.modules.remove(&hmod) {
         // The functions are freed together with the module. A function loaded
         // later can get the same address and must not inherit these globals
@@ -819,6 +925,41 @@ fn cu_memcpy_dto_d_async_v2(
     Ok(cuMemcpyDtoDAsync_v2Out {})
 }
 
+fn cu_memset_d32_v2(
+    state: &mut State,
+    input: &ArchivedcuMemsetD32_v2In,
+) -> Result<cuMemsetD32_v2Out, CUerror> {
+    let dptr = CUdeviceptr_v2(state.devmemory.translate(input.dstDevice.to_native())?);
+    let n = input.N.to_native();
+    unsafe { cuMemsetD32_v2(dptr, input.ui.to_native(), n as usize) }?;
+    Ok(cuMemsetD32_v2Out {})
+}
+
+fn cu_stream_synchronize(
+    state: &mut State,
+    input: &ArchivedcuStreamSynchronizeIn,
+) -> Result<cuStreamSynchronizeOut, CUerror> {
+    let cu_stream = state.handles.get(input.hStream.to_native())?;
+    unsafe { cuStreamSynchronize(CUstream(cu_stream)) }?;
+    Ok(cuStreamSynchronizeOut {})
+}
+
+fn cu_memcpy_dtoh_v2(
+    state: &mut State,
+    input: &ArchivedcuMemcpyDtoH_v2In,
+) -> Result<cuMemcpyDtoH_v2Out, CUerror> {
+    let devptr = state.devmemory.translate(input.src_device.to_native())?;
+    let mut dst_host = vec![0u8; input.byte_count.to_native() as usize];
+    unsafe {
+        cuMemcpyDtoH_v2(
+            dst_host.as_mut_ptr().cast(),
+            CUdeviceptr_v2(devptr),
+            dst_host.len(),
+        )
+    }?;
+    Ok(cuMemcpyDtoH_v2Out { dst_host })
+}
+
 fn cu_memset_d8_v2(
     state: &mut State,
     input: &ArchivedcuMemsetD8_v2In,
@@ -896,6 +1037,10 @@ fn cu_mem_free_v2(
     input: &ArchivedcuMemFree_v2In,
 ) -> Result<cuMemFree_v2Out, CUerror> {
     let dptr = input.dptr.to_native();
+    // cuMemFree waits for the device to go idle. Freeing only returns the
+    // range to our allocator, so without the wait the next allocation could
+    // reuse memory that queued kernels still read and write
+    unsafe { cuCtxSynchronize() }?;
     state.devmemory.free(dptr)?;
     Ok(cuMemFree_v2Out {})
 }
@@ -904,6 +1049,8 @@ fn cu_tex_ref_set_format(
     state: &mut State,
     input: &ArchivedcuTexRefSetFormatIn,
 ) -> Result<cuTexRefSetFormatOut, CUerror> {
+    // See cu_tex_ref_set_address_v2
+    unsafe { cuCtxSynchronize() }?;
     let tex_ref = state.handles.get(input.hTexRef.to_native())?;
     unsafe {
         cuTexRefSetFormat(
@@ -919,6 +1066,8 @@ fn cu_tex_ref_set_flags(
     state: &mut State,
     input: &ArchivedcuTexRefSetFlagsIn,
 ) -> Result<cuTexRefSetFlagsOut, CUerror> {
+    // See cu_tex_ref_set_address_v2
+    unsafe { cuCtxSynchronize() }?;
     let tex_ref = state.handles.get(input.hTexRef.to_native())?;
     unsafe { cuTexRefSetFlags(tex_ref, input.Flags.to_native()) }?;
     Ok(cuTexRefSetFlagsOut {})
@@ -928,6 +1077,9 @@ fn cu_tex_ref_set_address_v2(
     state: &mut State,
     input: &ArchivedcuTexRefSetAddress_v2In,
 ) -> Result<cuTexRefSetAddress_v2Out, CUerror> {
+    // A launch reads its texture bindings when it runs, not when it is
+    // queued as in CUDA, so let queued launches finish with the old binding
+    unsafe { cuCtxSynchronize() }?;
     let mut byte_offset = 0;
     let dptr = input.dptr.to_native();
     let dptr = CUdeviceptr_v2(state.devmemory.translate(dptr)?);
@@ -1091,6 +1243,10 @@ fn cu_memcpy_hto_d_async_v2(
             stream,
         )
     }?;
+    // The source is the request buffer, which the next call overwrites
+    if SyncSettings::get().htod {
+        unsafe { cuStreamSynchronize(stream) }?;
+    }
     Ok(cuMemcpyHtoDAsync_v2Out {})
 }
 
@@ -1404,6 +1560,8 @@ cuda_function_declarations! {
         // cuTexRefSetMipmapLevelBias,
         // cuTexRefSetMipmapLevelClamp,
         cuStreamSynchronize,
+        cuMemsetD32_v2,
+        cuMemcpyDtoH_v2,
         cuDevicePrimaryCtxRetain,
         cuCtxSetCurrent,
     ]

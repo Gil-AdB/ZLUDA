@@ -30,6 +30,7 @@ macro_rules! not_implemented {
                 if !crate::initialized() {
                     return Err(CUerror::DEINITIALIZED);
                 }
+                crate::log_unsupported(stringify!($fn_name));
                 Err(cuda_types::cuda::CUerror::NOT_SUPPORTED)
             }
         )*
@@ -87,6 +88,7 @@ cuda_function_declarations! {
         cuMemAlloc_v2,
         cuMemcpyDtoD_v2,
         cuMemcpyDtoDAsync_v2,
+        cuMemcpyDtoH_v2,
         cuMemcpyDtoHAsync_v2,
         cuMemcpyHtoD_v2,
         cuMemcpyHtoDAsync_v2,
@@ -95,6 +97,7 @@ cuda_function_declarations! {
         cuMemGetAddressRange_v2,
         cuMemHostAlloc,
         cuMemsetD8_v2,
+        cuMemsetD32_v2,
         cuModuleGetFunction,
         cuModuleGetGlobal_v2,
         cuModuleGetSurfRef,
@@ -105,6 +108,7 @@ cuda_function_declarations! {
         cuStreamCreate,
         cuStreamDestroy_v2,
         cuStreamQuery,
+        cuStreamSynchronize,
         cuTexRefSetAddress_v2,
         cuTexRefSetAddressMode,
         cuTexRefSetFilterMode,
@@ -723,6 +727,52 @@ pub(crate) fn cu_memset_d8_v2(
             dstDevice: CudaEncode::encode(dst_device),
             uc,
             N: u32_le::from_native(n as u32),
+        },
+    )?;
+    Ok(())
+}
+
+pub(crate) fn cu_memset_d32_v2(
+    dst_device: CUdeviceptr,
+    ui: ::core::ffi::c_uint,
+    n: usize,
+) -> Result<(), CUerror> {
+    GlobalState::remote_call_zero_copy::<cuMemsetD32_v2Out>(
+        Opcode::cuMemsetD32_v2,
+        cuMemsetD32_v2In {
+            dstDevice: CudaEncode::encode(dst_device),
+            ui: CudaEncode::encode(ui),
+            N: u32_le::from_native(n as u32),
+        },
+    )?;
+    Ok(())
+}
+
+pub(crate) fn cu_memcpy_dto_h_v2(
+    dst_host: *mut ::core::ffi::c_void,
+    src_device: CUdeviceptr,
+    byte_count: usize,
+) -> Result<(), CUerror> {
+    if dst_host.is_null() || src_device.0.is_null() {
+        return Err(CUerror::INVALID_VALUE);
+    }
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_host.cast::<u8>(), byte_count) };
+    let result = GlobalState::remote_call_framed_out::<cuMemcpyDtoH_v2Out>(
+        Opcode::cuMemcpyDtoH_v2,
+        cuMemcpyDtoH_v2In {
+            src_device: CudaEncode::encode(src_device),
+            byte_count: u32_le::from_native(byte_count as u32),
+        },
+    )?;
+    dst_slice.copy_from_slice(&result.dst_host);
+    Ok(())
+}
+
+pub(crate) fn cu_stream_synchronize(stream: cuda_types::cuda::CUstream) -> Result<(), CUerror> {
+    GlobalState::remote_call_zero_copy::<cuStreamSynchronizeOut>(
+        Opcode::cuStreamSynchronize,
+        cuStreamSynchronizeIn {
+            hStream: CudaEncode::encode(stream),
         },
     )?;
     Ok(())
@@ -1389,6 +1439,31 @@ static INITIALIZED: AtomicBool = AtomicBool::new(true);
 
 fn initialized() -> bool {
     INITIALIZED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Notes each unsupported function the first time it is called, in
+/// `zluda32_unsupported.log` in the temp folder, so a game that quietly copes
+/// with the error still shows what it was missing
+fn log_unsupported(name: &'static str) {
+    use std::io::Write;
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let Ok(mut seen) = SEEN.lock() else {
+        return;
+    };
+    if seen.contains(&name) {
+        return;
+    }
+    seen.push(name);
+    let exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("zluda32_unsupported.log"))
+    {
+        let _ = writeln!(file, "{} {exe}: {name}", std::process::id());
+    }
 }
 
 fn deinitialize() {

@@ -44,6 +44,7 @@ macro_rules! generate_messages_inout {
             cuMemcpyDtoHAsync_v2,
             cuModuleGetSurfRef,
             cuMemcpyHtoD_v2,
+            cuMemcpyDtoH_v2,
             Startup,
         }
     };
@@ -92,6 +93,7 @@ cuda_function_declarations! {
         //cuMemcpyDtoHAsync_v2,
         //cuMemcpyHtoDAsync_v2,
         cuMemsetD8_v2,
+        cuMemsetD32_v2,
         // cuModuleGetFunction,
         // cuModuleGetGlobal_v2,
         // cuModuleGetTexRef,
@@ -99,6 +101,7 @@ cuda_function_declarations! {
         cuStreamCreate,
         cuStreamDestroy_v2,
         cuStreamQuery,
+        cuStreamSynchronize,
         cuTexRefSetAddressMode,
         cuTexRefSetAddress_v2,
         cuTexRefSetFilterMode,
@@ -387,6 +390,19 @@ pub struct zludaGetFunctionArgsIn {
 #[derive(Archive, Deserialize, Serialize, Debug, PartialEq, Clone)]
 pub struct zludaGetFunctionArgsOut {
     pub args: Vec<dark_api::FunctionArgInfo>,
+}
+
+#[repr(C)]
+#[derive(Portable, Archive, Deserialize, Serialize, Debug, PartialEq, Clone)]
+pub struct cuMemcpyDtoH_v2In {
+    pub src_device: <CUdeviceptr_v2 as CudaEncode>::WireObject,
+    pub byte_count: u32_le,
+}
+
+#[repr(C)]
+#[derive(Archive, Deserialize, Serialize, Debug, PartialEq, Clone)]
+pub struct cuMemcpyDtoH_v2Out {
+    pub dst_host: Vec<u8>,
 }
 
 #[repr(C)]
