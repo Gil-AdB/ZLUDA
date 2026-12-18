@@ -1273,7 +1273,7 @@ impl GlobalDelayedState {
     fn new<'a>(log_writer: &mut log::Writer, logger: &mut FnCallLog) -> LateInit<Self> {
         let settings = Settings::read_and_init(logger);
         logger.try_return(|| log_writer.late_init(&settings));
-        let libcuda = match unsafe { CudaDynamicFns::load_library(&settings.libcuda_path) } {
+        let mut libcuda = match unsafe { CudaDynamicFns::load_library(&settings.libcuda_path) } {
             Some(libcuda) => libcuda,
             None => {
                 logger.log(log::ErrorEntry::ErrorBox(
@@ -1283,7 +1283,7 @@ impl GlobalDelayedState {
             }
         };
         let mut cuda_state = trace::StateTracker::new(&settings);
-        capture::init(&mut cuda_state, &settings, logger);
+        capture::init(&mut cuda_state, &settings, logger, &mut libcuda);
         let delayed_state = GlobalDelayedState {
             libcuda,
             cuda_state,
@@ -1681,13 +1681,13 @@ pub(crate) fn cuMemFreeHost_Post(
 
 #[allow(non_snake_case)]
 pub(crate) fn cuCtxDestroy_v2_Post(
-    _ctx: CUcontext,
+    ctx: CUcontext,
     state: &mut trace::StateTracker,
     _fn_logger: &mut FnCallLog,
     result: CUresult,
 ) {
     if let (Some(recorder), Ok(())) = (&mut state.recorder, result) {
-        recorder.on_context_destroy();
+        recorder.on_context_destroy(ctx.0 as usize as u64);
     }
 }
 

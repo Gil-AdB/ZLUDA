@@ -10,7 +10,12 @@ use kernel_replay::record::{Device, LaunchParams, Pending, Recorder};
 use std::ffi::{c_char, c_void, CStr};
 use std::{env, mem, ptr};
 
-pub(crate) fn init(state: &mut trace::StateTracker, settings: &Settings, logger: &mut FnCallLog) {
+pub(crate) fn init(
+    state: &mut trace::StateTracker,
+    settings: &Settings,
+    logger: &mut FnCallLog,
+    libcuda: &mut CudaDynamicFns,
+) {
     let Some(capture_settings) =
         kernel_replay::record::Settings::from_env(settings.dump_dir.as_deref())
     else {
@@ -21,7 +26,18 @@ pub(crate) fn init(state: &mut trace::StateTracker, settings: &Settings, logger:
         .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
     match Recorder::new(capture_settings, mem::size_of::<usize>() as u8, executable) {
-        Ok(recorder) => {
+        Ok(mut recorder) => {
+            // Games create and destroy extra contexts next to the one PhysX
+            // runs in, so the recorder has to know which context owns what
+            if let Some(get_current) = libcuda.get_cuCtxGetCurrent() {
+                recorder.set_context_query(Box::new(move || {
+                    let mut context = CUcontext(ptr::null_mut());
+                    match get_current(&mut context) {
+                        Ok(()) => context.0 as usize as u64,
+                        Err(_) => 0,
+                    }
+                }));
+            }
             logger.log(log::ErrorEntry::CreatedDumpDirectory(
                 recorder.dir().to_path_buf(),
             ));

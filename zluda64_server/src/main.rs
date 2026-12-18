@@ -159,7 +159,7 @@ struct Global {
 
 impl Global {
     fn address(&self) -> u32 {
-        self.allocation.start * Allocator::ALLOCATION_UNIT
+        Allocator::address_of(self.allocation.start)
     }
 }
 
@@ -180,6 +180,54 @@ impl Allocator {
     // with larger pitch
     const ALLOCATION_UNIT: u32 = 256;
     const ALLOCATOR_SIZE: u32 = 512 * 1024 * 1024; // 512 MiB
+
+    /// The 32-bit address of the first byte of the window. 0 unless set with
+    /// `ZLUDA_32BIT_ADDRESS_BASE` (hex with 0x, or decimal). Replaying
+    /// recorded kernels sets it so that allocations can get the addresses
+    /// they had in the recording.
+    fn address_base() -> u32 {
+        static BASE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *BASE.get_or_init(|| {
+            let Ok(text) = std::env::var("ZLUDA_32BIT_ADDRESS_BASE") else {
+                return 0;
+            };
+            let text = text.trim();
+            let parsed = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => text.parse(),
+            };
+            match parsed {
+                Ok(base)
+                    if base % Self::ALLOCATION_UNIT == 0
+                        && base.checked_add(Self::ALLOCATOR_SIZE).is_some() =>
+                {
+                    base
+                }
+                _ => {
+                    eprintln!("zluda64_server: ignoring invalid ZLUDA_32BIT_ADDRESS_BASE {text:?}");
+                    0
+                }
+            }
+        })
+    }
+
+    fn address_of(unit: u32) -> u32 {
+        Self::address_base() + unit * Self::ALLOCATION_UNIT
+    }
+
+    /// Allocation units from the start of the window, None for an address
+    /// below the window
+    fn unit_of(address: u32) -> Option<u32> {
+        Some(address.checked_sub(Self::address_base())? / Self::ALLOCATION_UNIT)
+    }
+
+    /// The window's 64-bit address minus the address base: a kernel adds a
+    /// 32-bit address to it
+    fn kernel_base_ptr(&self) -> Result<*mut c_void, CUerror> {
+        Ok(self
+            .get_device_ptr()?
+            .wrapping_byte_sub(Self::address_base() as usize))
+    }
 
     fn new() -> Self {
         Self {
@@ -211,6 +259,22 @@ impl Allocator {
     fn alloc_range(&mut self, size: u32) -> Result<Range<u32>, CUerror> {
         self.get_or_allocate_device_ptr()?;
         let units = size.next_multiple_of(Self::ALLOCATION_UNIT) / Self::ALLOCATION_UNIT;
+        // With an address base set (recording or replaying kernels), large
+        // allocations are aligned like NVIDIA's driver aligns them, so that a
+        // recording made through ZLUDA can be replayed on NVIDIA at the same
+        // addresses
+        const LARGE: u32 = 2 * 1024 * 1024;
+        if Self::address_base() != 0 && size >= LARGE {
+            let alignment = LARGE / Self::ALLOCATION_UNIT;
+            let base_units = Self::address_base() / Self::ALLOCATION_UNIT;
+            // Aligns the window offset, so the address base must be aligned too
+            if base_units % alignment == 0 {
+                return self
+                    .allocator
+                    .allocate_range_aligned(units, alignment)
+                    .map_err(|_| CUerror::OUT_OF_MEMORY);
+            }
+        }
         self.allocator
             .allocate_range(units)
             .map_err(|_| CUerror::OUT_OF_MEMORY)
@@ -219,11 +283,11 @@ impl Allocator {
     fn alloc(&mut self, size: u32) -> Result<u32, CUerror> {
         let offset = self.alloc_range(size)?;
         self.allocation_ends.insert(offset.start, offset.end);
-        Ok(offset.start * Self::ALLOCATION_UNIT)
+        Ok(Self::address_of(offset.start))
     }
 
     fn free(&mut self, start: u32) -> Result<(), CUerror> {
-        let start_in_units = start / Allocator::ALLOCATION_UNIT;
+        let start_in_units = Self::unit_of(start).ok_or(CUerror::INVALID_VALUE)?;
         let end = self
             .allocation_ends
             .remove(&start_in_units)
@@ -236,7 +300,7 @@ impl Allocator {
         if offset == 0 {
             return Ok(ptr::null_mut());
         }
-        let base_ptr = self.get_device_ptr()?;
+        let base_ptr = self.kernel_base_ptr()?;
         Ok(base_ptr.wrapping_byte_add(offset as usize))
     }
 
@@ -245,8 +309,8 @@ impl Allocator {
         Ok(base_ptr.wrapping_byte_add(range.start as usize * Self::ALLOCATION_UNIT as usize))
     }
 
-    fn get_range(&self, mut offset: u32) -> Option<Range<u32>> {
-        offset /= Self::ALLOCATION_UNIT;
+    fn get_range(&self, address: u32) -> Option<Range<u32>> {
+        let offset = Self::unit_of(address)?;
         // Find last pair where `start <= ptr`
         let (start, alloc) = self.allocation_ends.range(..=offset).rev().next()?;
         let range = *start..*alloc;
@@ -889,7 +953,7 @@ fn cu_mem_get_address_range_v2(
         .get_range(input.dptr.to_native())
         .ok_or(CUerror::INVALID_VALUE)?;
     Ok(cuMemGetAddressRange_v2Out {
-        pbase: (range.start * Allocator::ALLOCATION_UNIT).into(),
+        pbase: Allocator::address_of(range.start).into(),
         psize: ((range.end - range.start) * Allocator::ALLOCATION_UNIT).into(),
     })
 }
@@ -930,7 +994,7 @@ fn cu_launch_kernel(
         .iter()
         .map(|p| p.as_ptr().cast_mut().cast::<c_void>())
         .collect::<Vec<_>>();
-    let mut base64_ptr = state.devmemory.get_device_ptr()?;
+    let mut base64_ptr = state.devmemory.kernel_base_ptr()?;
     params.push(ptr::from_mut(&mut base64_ptr).cast());
     let function = CUfunction(state.handles.get(input.f.to_native())?);
     let function_info = state
@@ -941,7 +1005,7 @@ fn cu_launch_kernel(
     let globals = function_info
         .globals
         .iter()
-        .map(|global| global.allocation.start * Allocator::ALLOCATION_UNIT)
+        .map(|global| global.address())
         .collect::<Vec<_>>();
     for g in globals.iter() {
         params.push(ptr::from_ref(g).cast_mut().cast());

@@ -23,6 +23,9 @@ struct FakeGpu {
     texture_bindings: Vec<(String, u64, u64)>,
     texture_names: HashMap<u64, String>,
     factor: f32,
+    /// Hand out the lowest free range that fits, like ZLUDA's 32-bit
+    /// allocator, instead of always moving on
+    first_fit: bool,
 }
 
 impl FakeGpu {
@@ -37,6 +40,7 @@ impl FakeGpu {
             texture_bindings: Vec::new(),
             texture_names: HashMap::new(),
             factor: 2.0,
+            first_fit: false,
         }
     }
 
@@ -114,6 +118,17 @@ impl Device for FakeGpu {
 
 impl Driver for FakeGpu {
     fn alloc(&mut self, size: u64) -> Result<u64, String> {
+        if self.first_fit {
+            let mut addr = self.next_addr;
+            for (base, data) in &self.memory {
+                if *base >= addr + size {
+                    break;
+                }
+                addr = addr.max(base + (data.len() as u64).next_multiple_of(0x1000));
+            }
+            self.memory.insert(addr, vec![0xcd; size as usize]);
+            return Ok(addr);
+        }
         let addr = self.next_addr;
         self.next_addr += size.next_multiple_of(0x1000) + 0x1000;
         self.memory.insert(addr, vec![0xcd; size as usize]);
@@ -222,6 +237,7 @@ fn settings(dir: &PathBuf) -> Settings {
         kernels: Vec::new(),
         regions: RegionSelection::All,
         max_bytes: u64::MAX,
+        trigger: None,
     }
 }
 
@@ -390,8 +406,18 @@ fn replay_indirect(
     relocate_embedded: bool,
     relocate_align: u64,
 ) -> (Status, u64) {
+    let report = replay_indirect_with(ptr_size, relocate_embedded, relocate_align, false);
+    (report.status, report.embedded_pointer_candidates)
+}
+
+fn replay_indirect_with(
+    ptr_size: usize,
+    relocate_embedded: bool,
+    relocate_align: u64,
+    same_addresses: bool,
+) -> kernel_replay::replay::LaunchReport {
     let dir = temp_dir(&format!(
-        "indirect{ptr_size}{relocate_embedded}{relocate_align}"
+        "indirect{ptr_size}{relocate_embedded}{relocate_align}{same_addresses}"
     ));
     let mut gpu = FakeGpu::new(ptr_size, 0x1000_0000);
     let mut recorder = Recorder::new(settings(&dir), ptr_size as u8, "test".into()).unwrap();
@@ -423,8 +449,15 @@ fn replay_indirect(
 
     let (store, info) = Store::open(&dir).unwrap();
     let launches = store.launches().unwrap();
-    let mut replay_gpu = FakeGpu::new(ptr_size, 0x7000_0000);
-    let report = replay_launch(
+    let mut replay_gpu = if same_addresses {
+        // Free memory starts below the recorded addresses
+        let mut gpu = FakeGpu::new(ptr_size, 0x0800_0000);
+        gpu.first_fit = true;
+        gpu
+    } else {
+        FakeGpu::new(ptr_size, 0x7000_0000)
+    };
+    replay_launch(
         &store,
         &info,
         &launches[0],
@@ -433,10 +466,19 @@ fn replay_indirect(
             tolerance: Tolerance::default(),
             relocate_embedded,
             relocate_align,
+            same_addresses,
             ..Options::default()
         },
-    );
-    (report.status, report.embedded_pointer_candidates)
+    )
+}
+
+#[test]
+fn same_addresses_need_no_relocation() {
+    for ptr_size in [4, 8] {
+        let report = replay_indirect_with(ptr_size, false, 0, true);
+        assert!(report.same_addresses);
+        assert_eq!(report.status, Status::Exact);
+    }
 }
 
 #[test]
@@ -457,6 +499,52 @@ fn pointers_stored_in_device_memory_need_relocation() {
         let (status, _) = replay_indirect(ptr_size, true, 1 << 40);
         assert_eq!(status, Status::Error);
     }
+}
+
+#[test]
+fn capture_waits_for_the_trigger_file() {
+    let dir = temp_dir("trigger");
+    let trigger = temp_dir("trigger_file");
+    let _ = std::fs::remove_file(&trigger);
+    let mut gpu = FakeGpu::new(4, 0x1000_0000);
+    let mut settings = settings(&dir);
+    settings.per_kernel = 1;
+    settings.trigger = Some(trigger.clone());
+    let mut recorder = Recorder::new(settings, 4, "test".into()).unwrap();
+    let data = gpu.alloc(40).unwrap();
+    recorder.on_alloc(data, 40);
+    let module = gpu.load_module(PTX).unwrap();
+    recorder.on_module_ptx(module, PTX);
+    let function = gpu.get_function(module, "scale").unwrap();
+    recorder.on_function(function, module, "scale");
+    let mut args = pointer(data, 4);
+    args.extend(pointer(data, 4));
+    args.extend(10u32.to_le_bytes());
+    let launch = |recorder: &mut Recorder, gpu: &mut FakeGpu| {
+        let params = LaunchParams {
+            function,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_mem_bytes: 0,
+            args: Some(&args),
+        };
+        match recorder.pre_launch(gpu, params) {
+            Some(pending) => {
+                recorder.post_launch(gpu, pending, 0);
+                true
+            }
+            None => false,
+        }
+    };
+    // Without the file nothing is recorded, and nothing is counted
+    assert!(!launch(&mut recorder, &mut gpu));
+    std::fs::write(&trigger, b"").unwrap();
+    // The file's state is cached for up to 100 ms
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(launch(&mut recorder, &mut gpu));
+    // per_kernel still applies
+    assert!(!launch(&mut recorder, &mut gpu));
+    std::fs::remove_file(&trigger).unwrap();
 }
 
 #[test]
@@ -645,8 +733,53 @@ fn texture_bound_to_null_is_unbound() {
 #[test]
 fn context_destroy_forgets_everything() {
     let (mut recorder, mut gpu, function, _, args, _) = scale_on("ctx_destroy", 64);
-    recorder.on_context_destroy();
+    recorder.on_context_destroy(0x100);
     // The function belonged to the destroyed context
+    assert!(!try_capture(&mut recorder, &mut gpu, function, &args));
+}
+
+// Arkham Origins creates a second context, loads and unloads a test module
+// in it and destroys it, while PhysX keeps running in the first one
+#[test]
+fn context_destroy_keeps_other_contexts() {
+    let dir = temp_dir("ctx_two");
+    let mut gpu = FakeGpu::new(4, 0x1000_0000);
+    let mut recorder = Recorder::new(settings(&dir), 4, "test".into()).unwrap();
+    let current = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0x100));
+    let query = current.clone();
+    recorder.set_context_query(Box::new(move || {
+        query.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+    let data = gpu.alloc(64).unwrap();
+    recorder.on_alloc(data, 64);
+    gpu.write(data, &[1u8; 64]).unwrap();
+    let module = gpu.load_module(PTX).unwrap();
+    recorder.on_module_ptx(module, PTX);
+    let function = gpu.get_function(module, "scale").unwrap();
+    recorder.on_function(function, module, "scale");
+    let mut args = pointer(data, 4);
+    args.extend(pointer(data, 4));
+    args.extend(16u32.to_le_bytes());
+
+    current.store(0x200, std::sync::atomic::Ordering::SeqCst);
+    let other_data = gpu.alloc(64).unwrap();
+    recorder.on_alloc(other_data, 64);
+    let other_module = gpu.load_module(PTX).unwrap();
+    recorder.on_module_ptx(other_module, PTX);
+    let other_function = gpu.get_function(other_module, "scale").unwrap();
+    recorder.on_function(other_function, other_module, "scale");
+    recorder.on_context_destroy(0x200);
+    current.store(0x100, std::sync::atomic::Ordering::SeqCst);
+
+    assert!(try_capture(&mut recorder, &mut gpu, function, &args));
+    assert!(!try_capture(&mut recorder, &mut gpu, other_function, &args));
+    let (store, _) = Store::open(&dir).unwrap();
+    let launch = &store.launches().unwrap()[0];
+    let bases: Vec<_> = launch.regions.iter().map(|r| r.addr).collect();
+    assert!(bases.contains(&data), "{bases:x?}");
+    assert!(!bases.contains(&other_data), "{bases:x?}");
+
+    recorder.on_context_destroy(0x100);
     assert!(!try_capture(&mut recorder, &mut gpu, function, &args));
 }
 

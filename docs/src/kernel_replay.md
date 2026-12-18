@@ -53,13 +53,30 @@ The exit code is 0 if everything matched, 1 on a mismatch and 2 on an error. `--
 
 Replay a capture on the GPU it was recorded on first. Kernels that are not deterministic (data races, atomics) will show differences there too, and those differences are not ZLUDA bugs.
 
+### Pointers stored in GPU memory
+
+Many kernels follow pointers they read from memory, such as a table of array addresses in constant memory. The recommended way to replay them is
+
+```
+zluda.exe -- zluda_replay.exe run <CAPTURE_DIR> --same-addresses --relocate-embedded
+```
+
+`--same-addresses` gives every allocation the address it had in the recording, so pointers stored in memory stay valid and nothing that only looks like a pointer is changed. Through 32-bit ZLUDA it sets `ZLUDA_32BIT_ADDRESS_BASE` (the 32-bit address of the start of ZLUDA's 512 MiB memory window) to just below the lowest recorded allocation, so the recording must span less than about 490 MiB. NVIDIA's driver also hands out the recorded addresses in practice. `--relocate-embedded` then only changes pointers to module globals, which get new addresses. Each launch's JSON report says in `same_addresses` whether placement worked. If it didn't, the replay falls back to relocation and adds a note.
+
+Other options:
+
+* `--relocate-embedded` alone rewrites every word in input memory that falls inside a recorded region. It also rewrites integers that only look like addresses (packed indices, for example), which gives wrong results.
+* `--relocate-globals` rewrites only inside module globals.
+* `--pad <MIB>` keeps that much memory allocated during the replay. On the recording GPU, any remaining dependence on addresses then shows up as mismatches or errors.
+* `--dump <DIR>` saves the replayed contents of every region that differs, for comparing in detail.
+
 ## Limitations
 
 * Launches that pass their parameters as `kernelParams` are recorded only if the parameter layout can be read from the module's PTX. Others are skipped and noted in `errors.log` inside the capture. Replay passes all parameters as one packed buffer (the `extra` argument of `cuLaunchKernel`), or as `kernelParams` with `--kernel-params`.
 * Modules must be PTX text. Precompiled modules are not recorded.
 * The recorder does not know data types. Memory is compared as 32 bit words: words that look like integers must be identical, everything else is compared as `float`.
-* Allocations end up at different addresses during replay. Pointers in the kernel arguments are found heuristically (any pointer-sized word that falls inside an allocation) and listed as `arg_pointers` in the launch's JSON file, which can be edited by hand. Pointers stored inside GPU memory are only rewritten with `--relocate-embedded`.
-* `--relocate-embedded` can mistake small floats for pointers and corrupt them, which shows up as mismatches even on the GPU the capture was recorded on. `--relocate-align <N>` only rewrites values that are a multiple of N. A larger N corrupts fewer floats but can miss real pointers, so compare against a replay with the same options on the recording GPU.
+* Without `--same-addresses`, allocations end up at different addresses during replay. Pointers in the kernel arguments are found heuristically (any pointer-sized word that falls inside an allocation) and listed as `arg_pointers` in the launch's JSON file, which can be edited by hand. Pointers stored inside GPU memory are only rewritten with `--relocate-embedded`.
+* Without `--same-addresses`, `--relocate-embedded` can mistake small floats or packed integers for pointers and corrupt them. `--relocate-align <N>` only rewrites values that are a multiple of N, which reduces the damage but misses real pointers. Check a mode with `--pad` on the recording GPU before trusting it.
 * Module globals are restored only if the application asked for their address. Surfaces and arrays are not recorded.
 * A capture can only be replayed by a `zluda_replay` of the same bitness as the recorded application.
 
