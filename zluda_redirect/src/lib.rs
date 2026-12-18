@@ -27,7 +27,9 @@ use windows_sys::core::{BOOL, PCSTR, PCWSTR, PSTR, PWSTR};
 use windows_sys::Win32::Foundation::{FALSE, FARPROC, NO_ERROR, TRUE};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExA, LoadLibraryExW, LOAD_LIBRARY_FLAGS,
+    GetProcAddress, LoadLibraryExA, LoadLibraryExW, DONT_RESOLVE_DLL_REFERENCES,
+    LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+    LOAD_LIBRARY_FLAGS,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessA, CreateProcessAsUserA, CreateProcessAsUserW, CreateProcessW,
@@ -38,6 +40,8 @@ use windows_sys::Win32::{
     System::LibraryLoader::{LoadLibraryA, LoadLibraryW},
 };
 use zluda_windows::{DllLookup, LIBRARIES};
+
+mod physx;
 
 static mut DETOUR_DROP: Option<DetourDetachGuard> = None;
 static mut DETOUR_PATHS: Option<DetourPaths> = None;
@@ -241,8 +245,42 @@ unsafe extern "system" fn ZludaLoadLibraryW_NoRedirect(lpLibFileName: LPCWSTR) -
     (LOAD_LIBRARY_W)(lpLibFileName)
 }
 
+unsafe fn load_physx_replacement_ascii(
+    file_name: PCSTR,
+    flags: LOAD_LIBRARY_FLAGS,
+) -> Option<HMODULE> {
+    if file_name.is_null() {
+        return None;
+    }
+    let file_name = CStr::from_ptr(file_name.cast()).to_str().ok()?;
+    let file_name = U16CString::from_str(file_name).ok()?;
+    load_physx_replacement_utf16(file_name.as_ptr(), flags)
+}
+
+unsafe fn load_physx_replacement_utf16(
+    file_name: PCWSTR,
+    flags: LOAD_LIBRARY_FLAGS,
+) -> Option<HMODULE> {
+    // The caller does not want to run the code
+    const NOT_EXECUTED: LOAD_LIBRARY_FLAGS = DONT_RESOLVE_DLL_REFERENCES
+        | LOAD_LIBRARY_AS_DATAFILE
+        | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+        | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+    if file_name.is_null() || flags & NOT_EXECUTED != 0 {
+        return None;
+    }
+    physx::load_replacement(
+        U16CStr::from_ptr_str(file_name).as_slice(),
+        LOAD_LIBRARY_W,
+        LOAD_LIBRARY_EX_W,
+    )
+}
+
 #[allow(non_snake_case)]
 unsafe extern "system" fn ZludaLoadLibraryA(file_name: PCSTR) -> HMODULE {
+    if let Some(module) = load_physx_replacement_ascii(file_name, 0) {
+        return module;
+    }
     LOAD_LIBRARY_A(DetourPaths::ascii_override(
         &*&raw const DETOUR_PATHS,
         file_name,
@@ -251,6 +289,9 @@ unsafe extern "system" fn ZludaLoadLibraryA(file_name: PCSTR) -> HMODULE {
 
 #[allow(non_snake_case)]
 unsafe extern "system" fn ZludaLoadLibraryW(file_name: LPCWSTR) -> HMODULE {
+    if let Some(module) = load_physx_replacement_utf16(file_name, 0) {
+        return module;
+    }
     LOAD_LIBRARY_W(DetourPaths::utf16_override(
         &*&raw const DETOUR_PATHS,
         file_name,
@@ -263,6 +304,9 @@ unsafe extern "system" fn ZludaLoadLibraryExA(
     hfile: windows_sys::Win32::Foundation::HANDLE,
     dwflags: LOAD_LIBRARY_FLAGS,
 ) -> HMODULE {
+    if let Some(module) = load_physx_replacement_ascii(file_name, dwflags) {
+        return module;
+    }
     LOAD_LIBRARY_EX_A(
         DetourPaths::ascii_override(&*&raw const DETOUR_PATHS, file_name),
         hfile,
@@ -276,6 +320,9 @@ unsafe extern "system" fn ZludaLoadLibraryExW(
     hfile: windows_sys::Win32::Foundation::HANDLE,
     dwflags: LOAD_LIBRARY_FLAGS,
 ) -> HMODULE {
+    if let Some(module) = load_physx_replacement_utf16(file_name, dwflags) {
+        return module;
+    }
     LOAD_LIBRARY_EX_W(
         DetourPaths::utf16_override(&*&raw const DETOUR_PATHS, file_name),
         hfile,
