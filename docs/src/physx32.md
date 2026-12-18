@@ -67,6 +67,24 @@ If your game does not work, try collecting a trace.
 
 Read more about traces [here](troubleshooting.md).
 
+### Physics that explodes or glitches
+
+Cloth or debris that flies apart, or objects pulled to the middle of the map,
+can come from GPU work running out of order. `zluda64_server` already waits
+for the GPU before every copy, which fixes this in Batman: Arkham Origins.
+To test other waits, set `ZLUDA_32BIT_SYNC` before starting the game, to a
+comma separated list of:
+
+* `all`: wait before every call. Slowest, use it to check whether a problem
+  is an ordering problem at all
+* `launch`, `copy`, `event`, `alloc`: wait before kernel launches, copies and
+  memsets, event and stream calls, or allocations
+* `nocopy`: don't wait before copies (the default does)
+* `htod`: wait for every asynchronous upload to finish
+
+Functions the game calls that ZLUDA doesn't support are listed in
+`%TEMP%\zluda32_unsupported.log`.
+
 ## Supported games
 
 ZLUDA has been tested with:
