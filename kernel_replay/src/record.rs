@@ -45,6 +45,10 @@ pub struct Settings {
     /// A launch that is already being captured still finishes, so the
     /// capture can end up larger by up to two snapshots of the GPU memory.
     pub max_bytes: u64,
+    /// If set, record only while this file exists. Launches before that
+    /// don't count towards `skip`, `every` and `per_kernel`, so a capture can
+    /// be started at the moment a problem shows up.
+    pub trigger: Option<PathBuf>,
 }
 
 impl Settings {
@@ -56,7 +60,8 @@ impl Settings {
     /// * `ZLUDA_CAPTURE_PER_KERNEL`, `ZLUDA_CAPTURE_SKIP`, `ZLUDA_CAPTURE_EVERY`,
     ///   `ZLUDA_CAPTURE_KERNELS` (comma separated substrings),
     ///   `ZLUDA_CAPTURE_REGIONS` (`all` or `args`),
-    ///   `ZLUDA_CAPTURE_MAX_MB` (size limit in MiB, `0` for none)
+    ///   `ZLUDA_CAPTURE_MAX_MB` (size limit in MiB, `0` for none),
+    ///   `ZLUDA_CAPTURE_TRIGGER` (record only while this file exists)
     pub fn from_env(default_parent: Option<&Path>) -> Option<Self> {
         Self::from_lookup(default_parent, |name| std::env::var(name).ok())
     }
@@ -103,6 +108,9 @@ impl Settings {
                 0 => u64::MAX,
                 mb => mb.saturating_mul(1024 * 1024),
             },
+            trigger: lookup("ZLUDA_CAPTURE_TRIGGER")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
         })
     }
 }
@@ -117,6 +125,7 @@ enum LiveKind {
 struct LiveRegion {
     size: u64,
     kind: LiveKind,
+    context: u64,
 }
 
 #[derive(Default, Clone)]
@@ -168,6 +177,13 @@ pub struct Recorder {
     seq: u64,
     unsupported_args_logged: bool,
     size_limit_logged: bool,
+    /// Context each module and pinned host allocation was created in
+    module_contexts: HashMap<u64, u64>,
+    host_contexts: HashMap<u64, u64>,
+    /// Asks the driver for the current context, see `set_context_query`
+    context_query: Option<Box<dyn FnMut() -> u64 + Send>>,
+    /// Whether the trigger file existed when last checked, and when
+    trigger_state: Option<(std::time::Instant, bool)>,
 }
 
 impl Recorder {
@@ -201,7 +217,22 @@ impl Recorder {
             seq: 0,
             unsupported_args_logged: false,
             size_limit_logged: false,
+            module_contexts: HashMap::new(),
+            host_contexts: HashMap::new(),
+            context_query: None,
+            trigger_state: None,
         })
+    }
+
+    /// Lets the recorder tell contexts apart. `query` returns the current
+    /// context, 0 if unknown. Without it everything is treated as belonging to
+    /// every context, so destroying any context forgets all of it.
+    pub fn set_context_query(&mut self, query: Box<dyn FnMut() -> u64 + Send>) {
+        self.context_query = Some(query);
+    }
+
+    fn current_context(&mut self) -> u64 {
+        self.context_query.as_mut().map_or(0, |query| query())
     }
 
     pub fn dir(&self) -> &Path {
@@ -210,11 +241,13 @@ impl Recorder {
 
     pub fn on_alloc(&mut self, addr: u64, size: u64) {
         if addr != 0 && size != 0 {
+            let context = self.current_context();
             self.regions.insert(
                 addr,
                 LiveRegion {
                     size,
                     kind: LiveKind::Alloc,
+                    context,
                 },
             );
         }
@@ -235,7 +268,9 @@ impl Recorder {
     /// Pinned host memory was allocated (`cuMemHostAlloc`, `cuMemAllocHost`)
     pub fn on_host_alloc(&mut self, host: u64, size: u64) {
         if host != 0 && size != 0 {
+            let context = self.current_context();
             self.host_allocs.insert(host, (size, None));
+            self.host_contexts.insert(host, context);
         }
     }
 
@@ -261,21 +296,53 @@ impl Recorder {
 
     /// Pinned host memory was freed (`cuMemFreeHost`)
     pub fn on_host_free(&mut self, host: u64) {
+        self.host_contexts.remove(&host);
         if let Some((_, Some(device))) = self.host_allocs.remove(&host) {
             self.on_free(device);
         }
     }
 
     /// A context was destroyed, which frees everything allocated and loaded
-    /// in it. Contexts are not tracked separately, so this forgets all memory,
-    /// modules and textures.
-    pub fn on_context_destroy(&mut self) {
-        self.regions.clear();
-        self.host_allocs.clear();
-        self.module_hashes.clear();
-        self.param_layouts.clear();
-        self.functions.clear();
-        self.textures.clear();
+    /// in it. Memory and modules of other contexts stay. Whatever was created
+    /// while the current context was unknown (0) is forgotten too, and so is
+    /// everything if the destroyed context itself is unknown.
+    pub fn on_context_destroy(&mut self, context: u64) {
+        let gone = |owner: u64| context == 0 || owner == 0 || owner == context;
+        let modules = self
+            .module_contexts
+            .iter()
+            .filter(|(_, owner)| gone(**owner))
+            .map(|(module, _)| *module)
+            .collect::<Vec<_>>();
+        for module in modules {
+            self.on_module_unload(module);
+        }
+        // Modules nobody saw being created in a context
+        let known = &self.module_contexts;
+        let orphan = |module: &u64| !known.contains_key(module);
+        if context == 0 {
+            self.module_hashes.clear();
+            self.param_layouts.clear();
+            self.functions.clear();
+            self.textures.clear();
+        } else {
+            self.module_hashes.retain(|module, _| !orphan(module));
+            self.param_layouts.retain(|module, _| !orphan(module));
+            self.functions.retain(|_, (module, _)| !orphan(module));
+            self.textures.retain(|_, t| !orphan(&t.module));
+        }
+        self.regions.retain(|_, region| !gone(region.context));
+        let hosts = &mut self.host_contexts;
+        self.host_allocs
+            .retain(|host, _| !gone(hosts.get(host).copied().unwrap_or(0)));
+        hosts.retain(|_, owner| !gone(*owner));
+    }
+
+    fn note_module_context(&mut self, module: u64) {
+        if !self.module_contexts.contains_key(&module) {
+            let context = self.current_context();
+            self.module_contexts.insert(module, context);
+        }
     }
 
     /// PTX text of a loaded module. Only the first text of a module is kept.
@@ -283,6 +350,7 @@ impl Recorder {
         if self.module_hashes.contains_key(&module) {
             return;
         }
+        self.note_module_context(module);
         // Loaders pass null-terminated text, the terminator is not content
         let ptx = match ptx.iter().position(|b| *b == 0) {
             Some(end) => &ptx[..end],
@@ -301,6 +369,7 @@ impl Recorder {
     }
 
     pub fn on_module_unload(&mut self, module: u64) {
+        self.module_contexts.remove(&module);
         self.module_hashes.remove(&module);
         self.param_layouts.remove(&module);
         self.functions.retain(|_, (m, _)| *m != module);
@@ -312,6 +381,7 @@ impl Recorder {
     }
 
     pub fn on_function(&mut self, function: u64, module: u64, name: &str) {
+        self.note_module_context(module);
         self.functions.insert(function, (module, name.to_string()));
     }
 
@@ -325,6 +395,8 @@ impl Recorder {
 
     pub fn on_global(&mut self, module: u64, name: &str, addr: u64, size: u64) {
         if addr != 0 && size != 0 {
+            self.note_module_context(module);
+            let context = self.module_contexts[&module];
             self.regions.insert(
                 addr,
                 LiveRegion {
@@ -333,6 +405,7 @@ impl Recorder {
                         module,
                         name: name.to_string(),
                     },
+                    context,
                 },
             );
         }
@@ -384,10 +457,30 @@ impl Recorder {
         (addr - base < region.size).then_some((*base, region))
     }
 
+    /// True without a trigger file, otherwise whether it exists, checked at
+    /// most every 100 ms
+    fn trigger_active(&mut self) -> bool {
+        let Some(trigger) = &self.settings.trigger else {
+            return true;
+        };
+        let now = std::time::Instant::now();
+        match self.trigger_state {
+            Some((checked, active)) if now.duration_since(checked).as_millis() < 100 => active,
+            _ => {
+                let active = trigger.exists();
+                self.trigger_state = Some((now, active));
+                active
+            }
+        }
+    }
+
     fn should_capture(&mut self, kernel: &str) -> bool {
         if !self.settings.kernels.is_empty()
             && !self.settings.kernels.iter().any(|k| kernel.contains(k))
         {
+            return false;
+        }
+        if !self.trigger_active() {
             return false;
         }
         let counter = self.counters.entry(kernel.to_string()).or_default();

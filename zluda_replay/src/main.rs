@@ -29,11 +29,24 @@ OPTIONS for run:
     --atol <X>             Absolute tolerance for floats (default: 1e-6)
     --exact                Treat every difference as a mismatch
     --relocate-embedded    Also rewrite pointers stored inside input memory
+    --relocate-globals     Like --relocate-embedded, but only inside module
+                           globals (pointer tables in constant memory)
     --relocate-align N     With --relocate-embedded, only rewrite values that are
                            a multiple of N (fewer floats mistaken for pointers)
     --kernel-params        Pass arguments as kernelParams (one pointer each,
                            layout from the PTX) instead of a packed buffer
     --json <FILE>          Write a machine readable report
+    --from <SEQ>           Only launches from this one on
+    --same-addresses       Give allocations their recorded addresses where the
+                           driver allows (ZLUDA 32-bit: sets
+                           ZLUDA_32BIT_ADDRESS_BASE), so stored pointers need
+                           no rewriting. Combine with --relocate-embedded for
+                           pointers to module globals
+    --pad <MIB>            Keep this much device memory allocated during the
+                           replay, so allocations land away from their recorded
+                           addresses (a control for relocation mistakes)
+    --dump <DIR>           Save the replayed contents of every region that
+                           differs, as <DIR>/<SEQ>_region<ID>.bin
 
 selftest runs a small built-in kernel and checks its output. Run it under
 zluda_trace with ZLUDA_CAPTURE=1 to produce a minimal capture.
@@ -65,8 +78,11 @@ struct RunArgs {
     device: i32,
     kernel: Option<String>,
     launch: Option<u64>,
+    from: Option<u64>,
     options: Options,
     json: Option<PathBuf>,
+    dump: Option<PathBuf>,
+    pad_mib: u64,
 }
 
 fn parse<T: std::str::FromStr>(flag: &str, value: Option<String>) -> Result<T, String> {
@@ -84,8 +100,11 @@ fn parse_run_args(mut args: impl Iterator<Item = String>) -> Result<RunArgs, Str
         device: 0,
         kernel: None,
         launch: None,
+        from: None,
         options: Options::default(),
         json: None,
+        dump: None,
+        pad_mib: 0,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -97,9 +116,20 @@ fn parse_run_args(mut args: impl Iterator<Item = String>) -> Result<RunArgs, Str
             "--atol" => result.options.tolerance.atol = parse(&arg, args.next())?,
             "--exact" => result.options.tolerance = Tolerance::EXACT,
             "--relocate-embedded" => result.options.relocate_embedded = true,
+            "--relocate-globals" => {
+                result.options.relocate_embedded = true;
+                result.options.relocate_globals_only = true;
+            }
             "--relocate-align" => result.options.relocate_align = parse(&arg, args.next())?,
             "--kernel-params" => result.options.kernel_params = true,
             "--json" => result.json = Some(PathBuf::from(parse::<String>(&arg, args.next())?)),
+            "--from" => result.from = Some(parse(&arg, args.next())?),
+            "--same-addresses" => result.options.same_addresses = true,
+            "--pad" => result.pad_mib = parse(&arg, args.next())?,
+            "--dump" => {
+                result.dump = Some(PathBuf::from(parse::<String>(&arg, args.next())?));
+                result.options.keep_actual = true;
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ if capture.is_none() => capture = Some(PathBuf::from(arg)),
             _ => return Err(format!("unexpected argument {arg:?}")),
@@ -251,17 +281,54 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
     let selected = launches
         .iter()
         .filter(|l| args.launch.is_none_or(|seq| l.seq == seq))
+        .filter(|l| args.from.is_none_or(|seq| l.seq >= seq))
         .filter(|l| args.kernel.as_ref().is_none_or(|k| l.kernel.contains(k)))
         .collect::<Vec<_>>();
     if selected.is_empty() {
         return Err("no launches to replay".to_string());
     }
+    if args.options.same_addresses {
+        // ZLUDA's 32-bit memory is a 512 MiB window. Start its addresses a
+        // little below the lowest recorded allocation, leaving room for the
+        // module's globals, which are allocated first.
+        const GLOBALS_ROOM: u64 = 16 << 20;
+        let lowest = selected
+            .iter()
+            .flat_map(|l| &l.regions)
+            .filter(|r| matches!(r.kind, kernel_replay::format::RegionKind::Alloc))
+            .map(|r| r.addr)
+            .min()
+            .unwrap_or(0);
+        let base = lowest.saturating_sub(GLOBALS_ROOM) & !0xffff;
+        if base > 0 && std::env::var_os("ZLUDA_32BIT_ADDRESS_BASE").is_none() {
+            println!("ZLUDA 32-bit addresses start at {base:#x}");
+            // SAFETY: no other threads yet
+            unsafe { std::env::set_var("ZLUDA_32BIT_ADDRESS_BASE", format!("{base:#x}")) };
+        }
+    }
     let mut driver = cuda::Cuda::new(&args.cuda, args.device)?;
     println!("Replaying on {} ({})", driver.device_name, args.cuda);
+    // Moves every replayed allocation away from its recorded address. Replayed
+    // on the recording GPU, relocation mistakes then show up as mismatches.
+    let _pad = if args.pad_mib > 0 {
+        Some(kernel_replay::replay::Driver::alloc(
+            &mut driver,
+            args.pad_mib * 1024 * 1024,
+        )?)
+    } else {
+        None
+    };
     let mut reports = Vec::with_capacity(selected.len());
     for launch in selected {
-        let report = replay_launch(&store, &info, launch, &mut driver, args.options);
+        let mut report = replay_launch(&store, &info, launch, &mut driver, args.options);
         print_report(&report);
+        if let Some(dir) = &args.dump {
+            for (region, data) in report.actual.drain(..) {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                let file = dir.join(format!("{:06}_region{region}.bin", report.seq));
+                std::fs::write(&file, data).map_err(|e| format!("{}: {e}", file.display()))?;
+            }
+        }
         reports.push(report);
     }
     let count = |status: Status| reports.iter().filter(|r| r.status == status).count();

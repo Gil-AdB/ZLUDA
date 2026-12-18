@@ -65,9 +65,20 @@ pub struct Options {
     /// of this. Real pointers are aligned to their data, small floats that
     /// look like addresses mostly aren't. 0 and 1 rewrite every candidate.
     pub relocate_align: u64,
+    /// With `relocate_embedded`, rewrite only inside module globals (such as
+    /// tables of pointers in constant memory), never inside allocations.
+    /// Allocations often hold packed indices that look like addresses.
+    pub relocate_globals_only: bool,
     /// Launch with `kernelParams` (one pointer per parameter, the layout read
     /// from the PTX) instead of the packed buffer most recordings use
     pub kernel_params: bool,
+    /// Keep the replayed contents of every region that differs, see
+    /// `LaunchReport::actual`
+    pub keep_actual: bool,
+    /// Try to give every allocation the address it had in the recording, so
+    /// that pointers stored in memory need no rewriting. Falls back to
+    /// relocation when the driver hands out other addresses.
+    pub same_addresses: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -96,7 +107,13 @@ pub struct LaunchReport {
     /// Pointer-like words found in input memory, see `Options::relocate_embedded`
     pub embedded_pointer_candidates: u64,
     pub embedded_pointers_relocated: bool,
+    /// Every allocation got its recorded address, see `Options::same_addresses`
+    pub same_addresses: bool,
     pub notes: Vec<String>,
+    /// With `Options::keep_actual`: region id and its contents after the
+    /// replayed launch, for every region that differs
+    #[serde(skip)]
+    pub actual: Vec<(u32, Vec<u8>)>,
 }
 
 /// Maps recorded device addresses to addresses in the replay
@@ -133,6 +150,33 @@ fn write_word(data: &mut [u8], offset: usize, size: usize, value: u64) {
     data[offset..offset + size].copy_from_slice(&value.to_le_bytes()[..size]);
 }
 
+/// Allocate `size` bytes, at `target` if the driver allows: allocations below
+/// it are filled with placeholder allocations (kept in `fillers` until the
+/// launch ends). Works with allocators that hand out the lowest or the best
+/// fitting free range, such as ZLUDA's 32-bit one. Returns wherever the block
+/// ended up.
+fn alloc_at(
+    driver: &mut dyn Driver,
+    target: u64,
+    size: u64,
+    fillers: &mut Vec<u64>,
+) -> Result<u64, String> {
+    for _ in 0..64 {
+        let block = driver.alloc(size)?;
+        if block == target || block > target {
+            return Ok(block);
+        }
+        driver.free(block)?;
+        let filler = driver.alloc(target - block)?;
+        fillers.push(filler);
+        if filler != block {
+            // An allocator that doesn't reuse the freed range: give up
+            return driver.alloc(size);
+        }
+    }
+    driver.alloc(size)
+}
+
 struct Resources {
     module: Option<u64>,
     allocations: Vec<u64>,
@@ -155,7 +199,9 @@ pub fn replay_launch(
         no_recorded_output: false,
         embedded_pointer_candidates: 0,
         embedded_pointers_relocated: options.relocate_embedded,
+        same_addresses: false,
         notes: launch.notes.clone(),
+        actual: Vec::new(),
     };
     let mut resources = Resources {
         module: None,
@@ -249,7 +295,12 @@ fn replay_inner(
         }
         let first = alloc_order[run_start].0;
         let (last_addr, last_size, _) = alloc_order[run_end - 1];
-        let block = driver.alloc(last_addr + last_size - first)?;
+        let size = last_addr + last_size - first;
+        let block = if options.same_addresses {
+            alloc_at(driver, first, size, &mut resources.allocations)?
+        } else {
+            driver.alloc(size)?
+        };
         resources.allocations.push(block);
         for &(addr, _, index) in &alloc_order[run_start..run_end] {
             alloc_base[index] = Some(block + (addr - first));
@@ -272,6 +323,24 @@ fn replay_inner(
         };
         map.new_base.push(base);
     }
+    report.same_addresses = launch
+        .regions
+        .iter()
+        .zip(&map.new_base)
+        .all(|(r, base)| !matches!(r.kind, RegionKind::Alloc) || r.addr == *base);
+    if options.same_addresses && !report.same_addresses {
+        if let Some((region, base)) = launch
+            .regions
+            .iter()
+            .zip(&map.new_base)
+            .find(|(r, base)| matches!(r.kind, RegionKind::Alloc) && r.addr != **base)
+        {
+            report.notes.push(format!(
+                "allocations did not get their recorded addresses ({:#x} got {base:#x}), relocated",
+                region.addr
+            ));
+        }
+    }
 
     // Upload the recorded input memory
     for (region, base) in launch.regions.iter().zip(map.new_base.clone()) {
@@ -282,7 +351,12 @@ fn replay_inner(
             let value = read_word(&data, offset, ptr_size);
             if let Some(translated) = map.translate(value) {
                 report.embedded_pointer_candidates += 1;
-                if options.relocate_embedded && value % options.relocate_align.max(1) == 0 {
+                let in_scope = !options.relocate_globals_only
+                    || matches!(region.kind, RegionKind::Global { .. });
+                if options.relocate_embedded
+                    && in_scope
+                    && value % options.relocate_align.max(1) == 0
+                {
                     write_word(&mut data, offset, ptr_size, translated);
                 }
             }
@@ -383,6 +457,9 @@ fn replay_inner(
         }
         if diff.words_mismatched > 0 || diff.words_within_tolerance > 0 {
             report.regions.push(diff);
+            if options.keep_actual {
+                report.actual.push((region.id, actual));
+            }
         }
     }
     Ok(status)
