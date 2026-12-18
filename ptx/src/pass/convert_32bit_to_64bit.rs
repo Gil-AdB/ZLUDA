@@ -60,36 +60,15 @@ pub(super) fn collect_globals<'a, 'input>(
     let (ids, globals): (Vec<SpirvWord>, Vec<Global32Bit>) = directives
         .iter()
         .filter_map(|directive| match directive {
-            Directive2::Variable(
-                _,
-                ast::Variable {
-                    info:
-                        ast::VariableInfo {
-                            align,
-                            v_type:
-                                ast::Type::Array(
-                                    None,
-                                    ast::ScalarType::U8 | ast::ScalarType::B8,
-                                    array_dims,
-                                ),
-                            state_space: ast::StateSpace::Const | ast::StateSpace::Global,
-                            array_init,
-                        },
-                    name,
-                },
-            ) if array_dims.len() == 1
-                && array_init.iter().all(|x| {
-                    matches!(
-                        x,
-                        RegOrImmediate::Imm(
-                            ptx_parser::ImmediateValue::U64(_) | ptx_parser::ImmediateValue::S64(_)
-                        )
-                    )
-                }) =>
-            {
-                Some(get_global_details(resolver, align, array_init, *name))
-            }
             Directive2::Variable(_, var) if pass_through_variable(var) => None,
+            Directive2::Variable(_, var)
+                if matches!(
+                    var.info.state_space,
+                    ast::StateSpace::Const | ast::StateSpace::Global
+                ) =>
+            {
+                Some(get_global_details(resolver, var))
+            }
             Directive2::Method(..) => None,
             _ => Some(Err(error_todo())),
         })
@@ -106,36 +85,77 @@ fn pass_through_variable(variable: &Variable<SpirvWord>) -> bool {
 
 fn get_global_details<'input>(
     resolver: &mut GlobalStringIdentResolver2<'input>,
-    align: &Option<u32>,
-    array_init: &Vec<RegOrImmediate<SpirvWord>>,
-    name: SpirvWord,
+    variable: &Variable<SpirvWord>,
 ) -> Result<(SpirvWord, Global32Bit), TranslateError> {
     let entry = resolver
         .ident_map
-        .get(&name)
+        .get(&variable.name)
         .ok_or_else(error_unreachable)?;
     let text_name = entry
         .name
         .as_ref()
         .ok_or_else(error_unreachable)?
         .to_string();
-    let align = align.unwrap_or(1);
-    let initializer = array_init
-        .iter()
-        .map(|x| match x {
-            RegOrImmediate::Imm(ptx_parser::ImmediateValue::U64(x)) => Ok(*x as u8),
-            RegOrImmediate::Imm(ptx_parser::ImmediateValue::S64(x)) => Ok(*x as u8),
-            _ => Err(error_unreachable()),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let layout = variable.info.v_type.layout().ok_or_else(error_todo)?;
     Ok((
-        name,
+        variable.name,
         Global32Bit {
             name: text_name,
-            align,
-            initializer,
+            align: variable.info.align.unwrap_or(layout.align() as u32),
+            initializer: get_initializer_bytes(&variable.info, layout.size())?,
         },
     ))
+}
+
+// Returns content of the variable as it should be laid out in the GPU memory
+fn get_initializer_bytes(
+    info: &ast::VariableInfo<SpirvWord>,
+    size: usize,
+) -> Result<Vec<u8>, TranslateError> {
+    let scalar_type = match info.v_type {
+        ast::Type::Scalar(type_) | ast::Type::Vector(_, type_) | ast::Type::Array(_, type_, _) => {
+            type_
+        }
+        ast::Type::Texref | ast::Type::Surfref => return Err(error_unreachable()),
+    };
+    let mut result = Vec::with_capacity(size);
+    for value in info.array_init.iter() {
+        match value {
+            RegOrImmediate::Imm(value) => append_immediate(&mut result, scalar_type, *value)?,
+            // Address of another global, it's not known until the module is loaded
+            RegOrImmediate::Reg(_) => return Err(error_todo()),
+        }
+    }
+    if result.len() > size {
+        return Err(error_unreachable());
+    }
+    // Parser does not support initializers for vectors and multi-dimensional
+    // arrays. They are always zeroed and have fewer initial values than elements
+    result.resize(size, 0);
+    Ok(result)
+}
+
+fn append_immediate(
+    result: &mut Vec<u8>,
+    type_: ast::ScalarType,
+    value: ast::ImmediateValue,
+) -> Result<(), TranslateError> {
+    use ast::{ImmediateValue, ScalarKind, ScalarType};
+    let size = type_.size_of() as usize;
+    let bits = match (type_, value) {
+        (_, value) if value.get_bits() == 0 => 0,
+        (ScalarType::F16, ImmediateValue::F32(x)) => half::f16::from_f32(x).to_bits() as u128,
+        (ScalarType::F16, ImmediateValue::F64(x)) => half::f16::from_f64(x).to_bits() as u128,
+        (ScalarType::F32, ImmediateValue::F64(x)) => (x as f32).to_bits() as u128,
+        (ScalarType::F64, ImmediateValue::F32(x)) => (x as f64).to_bits() as u128,
+        (ScalarType::F32 | ScalarType::B32, ImmediateValue::F32(x)) => x.to_bits() as u128,
+        (ScalarType::F64 | ScalarType::B64, ImmediateValue::F64(x)) => x.to_bits() as u128,
+        (_, ImmediateValue::U64(x)) if type_.kind() != ScalarKind::Float => x as u128,
+        (_, ImmediateValue::S64(x)) if type_.kind() != ScalarKind::Float => x as i128 as u128,
+        _ => return Err(error_todo()),
+    };
+    result.extend_from_slice(&bits.to_le_bytes()[..size]);
+    Ok(())
 }
 
 fn run_directive<'input>(

@@ -108,3 +108,55 @@ fn explicit_args_size_align_32bit_respects_align() -> Result<(), TranslateError>
     assert_eq!(args, &[(4, 4), (2, 2), (1, 1), (12, 4), (16, 8), (4, 4)]);
     Ok(())
 }
+
+// Global variables of a 32 bit module are placed in the memory by the host, so
+// their content must be converted to bytes. PhysX's cloth solver has a `.f32`
+#[test]
+fn globals_32bit_layout() -> Result<(), TranslateError> {
+    let ptx = "
+.version 5.0
+.target sm_60
+.address_size 32
+
+.global .align 4 .f32 float_scalar = 0f3F733333;
+.global .u32 uninitialized;
+.const .s16 signed_array[3] = {-2, 258};
+.global .align 16 .b8 bytes[4] = {10, 255};
+.global .f32 float_array[2] = {0f3f800000};
+.global .f64 double = 0d3ff8000000000000;
+.const .v4 .f32 vector;
+.global .u16 multi_dim[2][3];
+.global .b32 float_bits = 0f3f800000;
+
+.visible .entry kernel()
+{
+    ret;
+}
+";
+    let ast = ast::parse_module_checked(ptx).unwrap();
+    let attributes = pass::Attributes {
+        clock_rate: 2124000,
+    };
+    let module = crate::to_llvm_module(ast, attributes, |_| {})?;
+    let globals = module
+        .metadata32
+        .unwrap()
+        .globals
+        .into_iter()
+        .map(|g| (g.name.to_string(), g.align, g.initializer.to_vec()))
+        .collect::<Vec<_>>();
+    let expected = [
+        ("float_scalar", 4, 0.95f32.to_le_bytes().to_vec()),
+        ("uninitialized", 4, vec![0; 4]),
+        ("signed_array", 2, vec![0xfe, 0xff, 2, 1, 0, 0]),
+        ("bytes", 16, vec![10, 255, 0, 0]),
+        ("float_array", 4, vec![0, 0, 0x80, 0x3f, 0, 0, 0, 0]),
+        ("double", 8, 1.5f64.to_le_bytes().to_vec()),
+        ("vector", 16, vec![0; 16]),
+        ("multi_dim", 2, vec![0; 12]),
+        ("float_bits", 4, 1f32.to_le_bytes().to_vec()),
+    ]
+    .map(|(name, align, bytes)| (name.to_string(), align, bytes));
+    assert_eq!(globals, expected);
+    Ok(())
+}
