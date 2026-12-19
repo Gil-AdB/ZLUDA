@@ -35,8 +35,207 @@ struct State {
     /// if that failed) and the bytes of it the queued uploads still read
     staging: Option<*mut u8>,
     staging_used: usize,
+    /// Launches since the GPU was last given the queued work, see
+    /// `FastSettings::flush_every`
+    unflushed: u32,
+    /// `FastSettings::texref`: a texture object for every binding used
+    texobjects: FxHashMap<TexObjectKey, CUtexObject>,
+    /// Mapped host memory and kernel for `FastSettings::download`, set up on
+    /// first use (None inside if that failed)
+    readback: Option<Option<Readback>>,
     profiler: Option<Profiler>,
     stats: Stats,
+}
+
+/// HIP on Windows keeps launches in a software queue and only hands them to
+/// the GPU when something waits, or now and then in chunks. Each hand-off
+/// costs ~73 us of GPU time on an RX 9070 XT, and every wait for the GPU
+/// costs one, so a download after a wait for queued work costs two.
+///
+/// `ZLUDA_32BIT_FAST`, a comma separated list of the following. `download`
+/// and `texref` are on by default, `nodownload`, `notexref` and `none` turn
+/// them off (Arkham Origins, High PhysX, RX 9070 XT: 55 fps average, 41
+/// minimum without them; 60 average, the frame cap, and 58 minimum with them)
+/// * `download`: downloads of up to `READBACK_SIZE` bytes are done by a small
+///   kernel that writes the data and then a flag into mapped host memory,
+///   with one hand-off, while the server spins on the flag. The kernel runs
+///   in order with the work before it, so the wait before downloads (see
+///   `SyncSettings`) is left out, unless `ZLUDA_32BIT_SYNC` names `download`
+/// * `flush` or `flush=N`: hand queued work to the GPU after every N launches
+///   (default 16), so it runs while the game goes on. No faster in Arkham
+///   Origins, and without `texref` there it makes cloth explode
+/// * `texref`: bind textures without `cuTexRefSetAddress`, which waits for
+///   all queued GPU work (~75 us or more, PhysX binds ~3000 times a second).
+///   The server creates a texture object per binding once and writes its
+///   handle into the texture reference's `textureReference` in GPU memory
+///   with a queued upload, so launches see the bindings they were queued with
+struct FastSettings {
+    download: bool,
+    flush_every: u32,
+    texref: bool,
+}
+
+impl FastSettings {
+    fn get() -> &'static FastSettings {
+        static SETTINGS: std::sync::OnceLock<FastSettings> = std::sync::OnceLock::new();
+        SETTINGS.get_or_init(|| {
+            let mut settings = FastSettings {
+                download: true,
+                flush_every: 0,
+                texref: true,
+            };
+            let text = std::env::var("ZLUDA_32BIT_FAST").unwrap_or_default();
+            for word in text
+                .split(',')
+                .map(str::trim)
+                .filter(|w| !w.is_empty() && *w != "0")
+            {
+                match word.split_once('=') {
+                    None if word == "download" => settings.download = true,
+                    None if word == "texref" => settings.texref = true,
+                    None if word == "nodownload" => settings.download = false,
+                    None if word == "notexref" => settings.texref = false,
+                    None if word == "none" => {
+                        settings.download = false;
+                        settings.texref = false;
+                        settings.flush_every = 0;
+                    }
+                    None if word == "flush" => settings.flush_every = 16,
+                    Some(("flush", n)) if n.parse::<u32>().is_ok() => {
+                        settings.flush_every = n.parse().unwrap()
+                    }
+                    _ => eprintln!("zluda64_server: ignoring {word:?} in ZLUDA_32BIT_FAST"),
+                }
+            }
+            settings
+        })
+    }
+}
+
+const READBACK_SIZE: usize = 1024 * 1024;
+/// Data starts after the flag, on its own cache lines
+const READBACK_DATA: usize = 256;
+
+struct Readback {
+    host: *mut u8,
+    device: CUdeviceptr,
+    kernel: CUfunction,
+    seq: u32,
+}
+
+const READBACK_PTX: &str = "
+.version 6.5
+.target sm_30
+.address_size 64
+.visible .entry zluda_readback(.param .u64 host, .param .u64 src, .param .u32 len, .param .u32 seq)
+{
+    .reg .u64 %rh; .reg .u64 %rs; .reg .u64 %a; .reg .u64 %b; .reg .u64 %x;
+    .reg .u32 %i; .reg .u32 %n; .reg .u32 %len; .reg .u32 %s; .reg .u32 %v; .reg .u16 %h; .reg .pred %p;
+    ld.param.u64 %rh, [host]; ld.param.u64 %rs, [src]; ld.param.u32 %len, [len]; ld.param.u32 %s, [seq];
+    add.u64 %rh, %rh, 256;
+    mov.u32 %i, %tid.x;
+    cvt.u64.u32 %x, %len; or.b64 %x, %x, %rs; and.b64 %x, %x, 3;
+    setp.ne.u64 %p, %x, 0; @%p bra BYTES;
+    shr.u32 %n, %len, 2;
+WORDS:
+    setp.ge.u32 %p, %i, %n; @%p bra DONE;
+    mul.wide.u32 %a, %i, 4; add.u64 %b, %rs, %a; ld.global.u32 %v, [%b];
+    add.u64 %b, %rh, %a; st.global.u32 [%b], %v;
+    add.u32 %i, %i, 1024; bra WORDS;
+BYTES:
+    setp.ge.u32 %p, %i, %len; @%p bra DONE;
+    cvt.u64.u32 %a, %i; add.u64 %b, %rs, %a; ld.global.u8 %h, [%b];
+    add.u64 %b, %rh, %a; st.global.u8 [%b], %h;
+    add.u32 %i, %i, 1024; bra BYTES;
+DONE:
+    membar.sys;
+    bar.sync 0;
+    mov.u32 %i, %tid.x; setp.ne.u32 %p, %i, 0; @%p bra END;
+    sub.u64 %rh, %rh, 256;
+    st.volatile.global.u32 [%rh], %s;
+END:
+    ret;
+}
+\0";
+
+impl Readback {
+    fn new() -> Result<Self, CUerror> {
+        let mut host = ptr::null_mut();
+        // CU_MEMHOSTALLOC_DEVICEMAP
+        unsafe { cuMemHostAlloc(&mut host, READBACK_DATA + READBACK_SIZE, 2) }?;
+        let mut device = unsafe { mem::zeroed() };
+        unsafe { cuMemHostGetDevicePointer_v2(&mut device, host, 0) }?;
+        let mut module = unsafe { mem::zeroed() };
+        unsafe { cuModuleLoadData(&mut module, READBACK_PTX.as_ptr().cast()) }?;
+        let mut kernel = unsafe { mem::zeroed() };
+        unsafe { cuModuleGetFunction(&mut kernel, module, c"zluda_readback".as_ptr()) }?;
+        unsafe { ptr::write_volatile(host.cast::<u32>(), 0) };
+        Ok(Readback {
+            host: host.cast(),
+            device,
+            kernel,
+            seq: 0,
+        })
+    }
+
+    /// Copies `len` bytes at `src` into `out` once the work queued on
+    /// `stream` before it is done
+    fn read(
+        &mut self,
+        stream: CUstream,
+        src: CUdeviceptr_v2,
+        out: &mut [u8],
+    ) -> Result<(), CUerror> {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let mut host = self.device.0 as u64;
+        let mut src = src.0 as u64;
+        let mut len = out.len() as u32;
+        let mut seq = self.seq;
+        let mut params = [
+            ptr::from_mut(&mut host).cast::<c_void>(),
+            ptr::from_mut(&mut src).cast(),
+            ptr::from_mut(&mut len).cast(),
+            ptr::from_mut(&mut seq).cast(),
+        ];
+        unsafe {
+            cuLaunchKernel(
+                self.kernel,
+                1,
+                1,
+                1,
+                1024,
+                1,
+                1,
+                0,
+                stream,
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        }?;
+        // Hands the queued work to the GPU, the answer (not ready) is ignored
+        let _ = unsafe { cuStreamQuery(stream) };
+        let flag = self.host.cast::<u32>();
+        let start = std::time::Instant::now();
+        loop {
+            if unsafe { ptr::read_volatile(flag) } == self.seq {
+                break;
+            }
+            std::hint::spin_loop();
+            if start.elapsed().as_secs() >= 2 {
+                // Something failed on the GPU: let the driver say what
+                unsafe { cuStreamSynchronize(stream) }?;
+                if unsafe { ptr::read_volatile(flag) } != self.seq {
+                    return Err(CUerror::UNKNOWN);
+                }
+                break;
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        unsafe {
+            ptr::copy_nonoverlapping(self.host.add(READBACK_DATA), out.as_mut_ptr(), out.len())
+        };
+        Ok(())
+    }
 }
 
 /// Uploads from pageable memory take ~75 us each on the RX 9070 XT, because
@@ -48,6 +247,24 @@ struct TexrefState {
     address: Option<(u32, u32, u32)>,
     format: Option<(u32, i32)>,
     flags: Option<u32>,
+    /// `FastSettings::texref`: address of the texture reference's
+    /// `textureReference` in GPU memory, None if unknown
+    global: Option<CUdeviceptr_v2>,
+    /// The texture object whose handle was last written there
+    written: Option<CUtexObject>,
+}
+
+/// Offset of `textureObject` in HIP's `textureReference` (17 four byte
+/// fields, then the 8 byte aligned handle), the only field ZLUDA's texture
+/// functions read
+const TEXREF_OBJECT_OFFSET: u64 = 72;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TexObjectKey {
+    address: u64,
+    bytes: u32,
+    format: (u32, i32),
+    flags: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +285,13 @@ struct Stats {
     /// Per reason: waits, waits skipped because the GPU was idle, microseconds
     waits: [(u64, u64, u64); 4],
     staged_uploads: u64,
+    /// `FastSettings`: downloads through the readback kernel and their
+    /// microseconds, hand-offs of queued launches
+    readbacks: (u64, u64),
+    flushes: u64,
+    texobjects_created: u64,
+    texobjects_destroyed: u64,
+    texref_fast: u64,
     texref_applied: u64,
     texref_skipped: u64,
     /// GPU time of each kernel with `ZLUDA_32BIT_PROFILE`: launches, ms
@@ -136,6 +360,11 @@ impl Stats {
             calls: BTreeMap::new(),
             waits: [(0, 0, 0); 4],
             staged_uploads: 0,
+            readbacks: (0, 0),
+            flushes: 0,
+            texobjects_created: 0,
+            texobjects_destroyed: 0,
+            texref_fast: 0,
             texref_applied: 0,
             texref_skipped: 0,
             kernels: FxHashMap::default(),
@@ -168,6 +397,16 @@ impl Stats {
             self.texref_applied, self.texref_skipped
         );
         text += &format!("uploads through pinned memory: {}\n", self.staged_uploads);
+        text += &format!(
+            "downloads through the readback kernel: {}, {} ms; flushes: {}\n",
+            self.readbacks.0,
+            self.readbacks.1 / 1000,
+            self.flushes
+        );
+        text += &format!(
+            "texture bindings without the driver: {}, texture objects created: {}, destroyed: {}\n",
+            self.texref_fast, self.texobjects_created, self.texobjects_destroyed
+        );
         if !self.kernels.is_empty() {
             text += &format!("kernel GPU time: {:.0} ms\n", self.kernel_ms);
             let mut kernels = self.kernels.iter().collect::<Vec<_>>();
@@ -530,10 +769,160 @@ impl State {
         stats.2 += start.elapsed().as_micros() as u64;
         self.gpu_busy = false;
         self.staging_used = 0;
+        self.unflushed = 0;
+        self.trim_texobjects();
         if let Some(profiler) = &mut self.profiler {
             profiler.collect(&mut self.stats, true);
         }
         Ok(())
+    }
+
+    /// Queues a copy of `data` to `dst`, through pinned memory when it fits
+    fn queue_upload(
+        &mut self,
+        dst: CUdeviceptr_v2,
+        data: &[u8],
+        stream: CUstream,
+    ) -> Result<(), CUerror> {
+        let len = data.len();
+        let mut source = data.as_ptr();
+        if len <= STAGING_SIZE / 16 {
+            if self.staging.is_none() {
+                let mut pinned = ptr::null_mut();
+                let allocated = unsafe { cuMemHostAlloc(&mut pinned, STAGING_SIZE, 0) };
+                self.staging = Some(if allocated.is_ok() {
+                    pinned.cast()
+                } else {
+                    ptr::null_mut()
+                });
+            }
+            let base = self.staging.unwrap_or(ptr::null_mut());
+            if !base.is_null() {
+                // Every earlier upload has finished once the GPU is idle
+                if self.staging_used + len > STAGING_SIZE {
+                    self.wait_for_gpu(WaitReason::Staging)?;
+                }
+                let at = unsafe { base.add(self.staging_used) };
+                unsafe { ptr::copy_nonoverlapping(source, at, len) };
+                source = at;
+                self.staging_used += len.next_multiple_of(256);
+                self.stats.staged_uploads += 1;
+            }
+        }
+        unsafe { cuMemcpyHtoDAsync_v2(dst, source.cast(), len, stream) }?;
+        // A pageable source is the request buffer, which the next call overwrites
+        if SyncSettings::get().htod {
+            unsafe { cuStreamSynchronize(stream) }?;
+        }
+        Ok(())
+    }
+
+    /// Destroys the cached texture objects no texture reference points at,
+    /// once there are many. PhysX binds sizes that follow the particle count,
+    /// thousands of distinct bindings in a few minutes. Only called when the
+    /// GPU is idle, so no queued launch still uses them
+    fn trim_texobjects(&mut self) {
+        // ZLUDA_32BIT_TEXOBJECTS changes the limit, for testing
+        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let limit = *LIMIT.get_or_init(|| {
+            std::env::var("ZLUDA_32BIT_TEXOBJECTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1024)
+        });
+        if self.texobjects.len() <= limit {
+            return;
+        }
+        let in_use = self
+            .texrefs
+            .values()
+            .filter_map(|t| t.written)
+            .collect::<rustc_hash::FxHashSet<_>>();
+        self.texobjects.retain(|_, object| {
+            if in_use.contains(object) {
+                return true;
+            }
+            let _ = unsafe { cuTexObjectDestroy(*object) };
+            false
+        });
+        self.stats.texobjects_destroyed += self.stats.texobjects_created
+            - self.stats.texobjects_destroyed
+            - self.texobjects.len() as u64;
+    }
+
+    /// `FastSettings::texref`: points the texture reference at a texture
+    /// object for its current binding. False if that can't be done here and
+    /// the driver has to bind it
+    fn write_texref(&mut self, id: u32) -> Result<bool, CUerror> {
+        let Some(texref) = self.texrefs.get(&id) else {
+            return Ok(false);
+        };
+        let (Some(global), Some((address, bytes, _)), Some(format)) =
+            (texref.global, texref.address, texref.format)
+        else {
+            return Ok(false);
+        };
+        let key = TexObjectKey {
+            address: self.devmemory.translate(address)? as u64,
+            bytes,
+            format,
+            flags: texref.flags.unwrap_or(0),
+        };
+        let object = match self.texobjects.get(&key) {
+            Some(object) => *object,
+            None => {
+                let mut resource: CUDA_RESOURCE_DESC = unsafe { mem::zeroed() };
+                resource.resType = CUresourcetype::CU_RESOURCE_TYPE_LINEAR;
+                resource.res.linear.devPtr = CUdeviceptr_v2(key.address as *mut c_void);
+                resource.res.linear.format = CUarray_format(format.0);
+                resource.res.linear.numChannels = format.1 as u32;
+                resource.res.linear.sizeInBytes = bytes as usize;
+                let mut texture: CUDA_TEXTURE_DESC = unsafe { mem::zeroed() };
+                texture.flags = key.flags;
+                let mut object = 0;
+                if unsafe { cuTexObjectCreate(&mut object, &resource, &texture, ptr::null()) }
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                self.stats.texobjects_created += 1;
+                self.texobjects.insert(key, object);
+                object
+            }
+        };
+        if texref.written != Some(object) {
+            let target = CUdeviceptr_v2((global.0 as u64 + TEXREF_OBJECT_OFFSET) as *mut c_void);
+            self.queue_upload(target, &object.to_le_bytes(), CUstream(ptr::null_mut()))?;
+            self.texrefs.get_mut(&id).unwrap().written = Some(object);
+        }
+        Ok(true)
+    }
+
+    /// Download through `Readback` if `FastSettings::download` is on and the
+    /// copy fits, otherwise None
+    fn try_readback(
+        &mut self,
+        stream: CUstream,
+        src: CUdeviceptr_v2,
+        out: &mut [u8],
+    ) -> Option<Result<(), CUerror>> {
+        if !FastSettings::get().download || out.len() > READBACK_SIZE {
+            return None;
+        }
+        let readback = self.readback.get_or_insert_with(|| Readback::new().ok());
+        let readback = readback.as_mut()?;
+        let start = std::time::Instant::now();
+        let result = readback.read(stream, src, out);
+        self.stats.readbacks.0 += 1;
+        self.stats.readbacks.1 += start.elapsed().as_micros() as u64;
+        if result.is_ok() && stream.0.is_null() {
+            // The null stream waits for all earlier work
+            self.gpu_busy = false;
+            self.staging_used = 0;
+            self.unflushed = 0;
+            self.trim_texobjects();
+        }
+        Some(result)
     }
 
     fn new() -> Result<Self, CUerror> {
@@ -552,6 +941,9 @@ impl State {
             gpu_busy: true,
             staging: None,
             staging_used: 0,
+            unflushed: 0,
+            texobjects: FxHashMap::default(),
+            readback: None,
             profiler: Profiler::enabled().then(|| Profiler {
                 free_events: Vec::new(),
                 pending: Default::default(),
@@ -571,11 +963,11 @@ impl State {
 ///   downloads, device to device copies or memsets; `copy` selects all four
 /// * `nocopy`, `notexref`: turn those waits off
 ///
-/// Waiting before downloads is the default. It stops cloth and debris
-/// exploding in Batman: Arkham Origins (waiting before uploads alone does
-/// not), for reasons not yet understood: tested on their own, downloads,
-/// copies, kernel arguments and texture bindings keep CUDA's ordering on an
-/// RX 9070 XT
+/// With `ZLUDA_32BIT_FAST=nodownload`, waiting before downloads is the
+/// default. It stops cloth and debris exploding in Batman: Arkham Origins
+/// (waiting before uploads alone does not), for reasons not yet understood.
+/// Downloads through `Readback` run in order with the work before them and
+/// need no wait
 struct SyncSettings {
     all: bool,
     htod: bool,
@@ -587,6 +979,8 @@ struct SyncSettings {
     texref: bool,
     event: bool,
     alloc: bool,
+    /// `download` was named, so it stays on with `ZLUDA_32BIT_FAST=download`
+    download_explicit: bool,
 }
 
 impl SyncSettings {
@@ -604,6 +998,7 @@ impl SyncSettings {
                 texref: false,
                 event: false,
                 alloc: false,
+                download_explicit: false,
             };
             let text = std::env::var("ZLUDA_32BIT_SYNC").unwrap_or_default();
             for word in text
@@ -617,13 +1012,17 @@ impl SyncSettings {
                     "launch" => settings.launch = true,
                     "copy" | "nocopy" => {
                         let on = word == "copy";
+                        settings.download_explicit = on;
                         settings.upload = on;
                         settings.download = on;
                         settings.devcopy = on;
                         settings.memset = on;
                     }
                     "upload" => settings.upload = true,
-                    "download" => settings.download = true,
+                    "download" => {
+                        settings.download = true;
+                        settings.download_explicit = true;
+                    }
                     "devcopy" => settings.devcopy = true,
                     "memset" => settings.memset = true,
                     "texref" => settings.texref = true,
@@ -634,6 +1033,9 @@ impl SyncSettings {
                 }
             }
             settings.htod |= settings.all;
+            if FastSettings::get().download && !settings.download_explicit {
+                settings.download = false;
+            }
             settings
         })
     }
@@ -1214,6 +1616,14 @@ fn cu_memcpy_dtoh_v2(
 ) -> Result<cuMemcpyDtoH_v2Out, CUerror> {
     let devptr = state.devmemory.translate(input.src_device.to_native())?;
     let mut dst_host = vec![0u8; input.byte_count.to_native() as usize];
+    if let Some(result) = state.try_readback(
+        CUstream(ptr::null_mut()),
+        CUdeviceptr_v2(devptr),
+        &mut dst_host,
+    ) {
+        result?;
+        return Ok(cuMemcpyDtoH_v2Out { dst_host });
+    }
     unsafe {
         cuMemcpyDtoH_v2(
             dst_host.as_mut_ptr().cast(),
@@ -1309,6 +1719,33 @@ fn cu_mem_free_v2(
     Ok(cuMemFree_v2Out {})
 }
 
+/// After the driver changed a texture reference (and wrote its own texture
+/// object into it), puts back the binding `State::write_texref` made
+fn rewrite_texref(state: &mut State, id: u32) -> Result<(), CUerror> {
+    if !FastSettings::get().texref {
+        return Ok(());
+    }
+    let Some(texref) = state.texrefs.get_mut(&id) else {
+        return Ok(());
+    };
+    texref.written = None;
+    if texref.address.is_some() && !state.write_texref(id)? {
+        // The driver's own binding is stale now: bind through the driver
+        let (address, bytes, _) = state.texrefs[&id].address.unwrap();
+        let mut byte_offset = 0;
+        let dptr = CUdeviceptr_v2(state.devmemory.translate(address)?);
+        unsafe {
+            cuTexRefSetAddress_v2(
+                &mut byte_offset,
+                state.handles.get(id)?,
+                dptr,
+                bytes as usize,
+            )
+        }?;
+    }
+    Ok(())
+}
+
 fn cu_tex_ref_set_format(
     state: &mut State,
     input: &ArchivedcuTexRefSetFormatIn,
@@ -1328,6 +1765,7 @@ fn cu_tex_ref_set_format(
     let result = unsafe { cuTexRefSetFormat(tex_ref, CUarray_format(format.0), format.1) };
     state.texrefs.entry(id).or_default().format = result.is_ok().then_some(format);
     result?;
+    rewrite_texref(state, id)?;
     Ok(cuTexRefSetFormatOut {})
 }
 
@@ -1350,6 +1788,7 @@ fn cu_tex_ref_set_flags(
     let result = unsafe { cuTexRefSetFlags(tex_ref, flags) };
     state.texrefs.entry(id).or_default().flags = result.is_ok().then_some(flags);
     result?;
+    rewrite_texref(state, id)?;
     Ok(cuTexRefSetFlagsOut {})
 }
 
@@ -1385,6 +1824,17 @@ fn cu_tex_ref_set_address_v2(
         state.wait_for_gpu(WaitReason::Texref)?;
     }
     state.stats.texref_applied += 1;
+    if FastSettings::get().texref {
+        let texref = state.texrefs.entry(id).or_default();
+        let previous = texref.address.replace((address, bytes, 0));
+        if state.write_texref(id)? {
+            state.stats.texref_fast += 1;
+            return Ok(cuTexRefSetAddress_v2Out {
+                ByteOffset: 0.into(),
+            });
+        }
+        state.texrefs.get_mut(&id).unwrap().address = previous;
+    }
     let mut byte_offset = 0;
     let dptr = CUdeviceptr_v2(state.devmemory.translate(address)?);
     let result = unsafe {
@@ -1395,6 +1845,7 @@ fn cu_tex_ref_set_address_v2(
             bytes as usize,
         )
     };
+    state.texrefs.entry(id).or_default().written = None;
     // After a failure the driver's binding is unknown
     state.texrefs.entry(id).or_default().address =
         result
@@ -1428,6 +1879,10 @@ fn cu_memcpy_dtoh_async_v2(
     let stream = input.stream.to_native();
     let stream = CUstream(state.handles.get(stream)?);
     let mut dst_host = vec![0u8; input.byte_count.to_native() as usize];
+    if let Some(result) = state.try_readback(stream, CUdeviceptr_v2(devptr), &mut dst_host) {
+        result?;
+        return Ok(cuMemcpyDtoHAsync_v2Out { dst_host });
+    }
     unsafe {
         cuMemcpyDtoHAsync_v2(
             dst_host.as_mut_ptr().cast(),
@@ -1515,6 +1970,16 @@ fn cu_launch_kernel(
         }
     }
     result?;
+    let flush_every = FastSettings::get().flush_every;
+    if flush_every > 0 {
+        state.unflushed += 1;
+        if state.unflushed >= flush_every {
+            // Hands the queued work to the GPU, the answer (not ready) is ignored
+            let _ = unsafe { cuStreamQuery(stream) };
+            state.unflushed = 0;
+            state.stats.flushes += 1;
+        }
+    }
     Ok(cuLaunchKernelOut {})
 }
 
@@ -1559,6 +2024,21 @@ fn cu_module_get_tex_ref(
             let mut texref = unsafe { mem::zeroed() };
             unsafe { cuModuleGetTexRef(&mut texref, CUmodule(hmod), name.as_ptr().cast()) }?;
             let handle = state.handles.insert(texref);
+            if FastSettings::get().texref {
+                let mut global = unsafe { mem::zeroed() };
+                let mut size = 0;
+                let found = unsafe {
+                    cuModuleGetGlobal_v2(
+                        &mut global,
+                        &mut size,
+                        CUmodule(hmod),
+                        name.as_ptr().cast(),
+                    )
+                };
+                if found.is_ok() && size as u64 >= TEXREF_OBJECT_OFFSET + 8 {
+                    state.texrefs.entry(handle).or_default().global = Some(global);
+                }
+            }
             *entry.insert(handle)
         }
     };
@@ -1573,36 +2053,7 @@ fn cu_memcpy_hto_d_async_v2(
 ) -> Result<cuMemcpyHtoDAsync_v2Out, CUerror> {
     let devptr = state.devmemory.translate(input.dst_device.to_native())?;
     let stream = CUstream(state.handles.get(input.stream.to_native())?);
-    let len = input.src_host.len();
-    let mut source = input.src_host.as_ptr();
-    if len <= STAGING_SIZE / 16 {
-        if state.staging.is_none() {
-            let mut pinned = ptr::null_mut();
-            let allocated = unsafe { cuMemHostAlloc(&mut pinned, STAGING_SIZE, 0) };
-            state.staging = Some(if allocated.is_ok() {
-                pinned.cast()
-            } else {
-                ptr::null_mut()
-            });
-        }
-        let base = state.staging.unwrap_or(ptr::null_mut());
-        if !base.is_null() {
-            // Every earlier upload has finished once the GPU is idle
-            if state.staging_used + len > STAGING_SIZE {
-                state.wait_for_gpu(WaitReason::Staging)?;
-            }
-            let at = unsafe { base.add(state.staging_used) };
-            unsafe { ptr::copy_nonoverlapping(source, at, len) };
-            source = at;
-            state.staging_used += len.next_multiple_of(256);
-            state.stats.staged_uploads += 1;
-        }
-    }
-    unsafe { cuMemcpyHtoDAsync_v2(CUdeviceptr_v2(devptr), source.cast(), len, stream) }?;
-    // A pageable source is the request buffer, which the next call overwrites
-    if SyncSettings::get().htod {
-        unsafe { cuStreamSynchronize(stream) }?;
-    }
+    state.queue_upload(CUdeviceptr_v2(devptr), &input.src_host, stream)?;
     Ok(cuMemcpyHtoDAsync_v2Out {})
 }
 
@@ -1894,6 +2345,7 @@ cuda_function_declarations! {
         // cuMemFree_v2,
         // cuMemGetAddressRange_v2,
         cuMemHostAlloc,
+        cuMemHostGetDevicePointer_v2,
         cuMemcpyDtoD_v2,
         cuMemcpyDtoDAsync_v2,
         cuMemcpyDtoHAsync_v2,
@@ -1901,7 +2353,9 @@ cuda_function_declarations! {
         cuMemcpyHtoDAsync_v2,
         cuMemsetD8_v2,
         cuModuleGetFunction,
-        // cuModuleGetGlobal_v2,
+        cuModuleGetGlobal_v2,
+        cuTexObjectCreate,
+        cuTexObjectDestroy,
         cuModuleGetTexRef,
         cuModuleLoadData,
         cuModuleUnload,
