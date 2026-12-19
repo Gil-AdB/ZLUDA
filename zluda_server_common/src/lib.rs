@@ -6,7 +6,7 @@ use rkyv::rend::{u32_le, u64_le};
 use rkyv::ser::{Allocator, Positional};
 use rkyv::{Archive, Deserialize, Portable, Serialize};
 use std::{mem, ptr, slice};
-use strum_macros::FromRepr;
+use strum_macros::{FromRepr, IntoStaticStr};
 use windows::core::{Owned, PCSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Memory::*;
@@ -24,7 +24,7 @@ macro_rules! generate_messages_inout {
         )*
 
         #[repr(u32)]
-        #[derive(FromRepr)]
+        #[derive(FromRepr, IntoStaticStr, Clone, Copy)]
         #[allow(non_camel_case_types)]
         pub enum Opcode {
             System = 0,

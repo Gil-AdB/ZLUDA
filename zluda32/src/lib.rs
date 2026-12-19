@@ -129,6 +129,23 @@ struct GlobalState {
     server: ipc::Server,
     function_args: FxHashMap<CUfunction, Vec<FunctionArgInfo>>,
     contexts: Contexts,
+    /// What each texture reference was last set to on the server, by handle
+    texrefs: FxHashMap<u32, TexrefCache>,
+}
+
+/// PhysX unbinds every texture after use and sets the same binding, format
+/// and flags again before the next launch, about two calls per launch. The
+/// server leaves out unbinding and repeated settings (see zluda64_server), so
+/// they are answered here without a round trip
+struct TexrefCache {
+    module: u32,
+    address: Option<(u32, u32, u32)>,
+    format: Option<(u32, i32)>,
+    flags: Option<u32>,
+}
+
+fn texref_key(texref: CUtexref) -> u32 {
+    CudaEncode::encode(texref).to_native()
 }
 
 impl GlobalState {
@@ -139,6 +156,7 @@ impl GlobalState {
                 function_args: FxHashMap::default(),
                 server: unsafe { ipc::Server::start() }?,
                 contexts: Contexts::new(),
+                texrefs: FxHashMap::default(),
             }))
         })
         .as_ref()
@@ -217,6 +235,8 @@ impl GlobalState {
                 )?;
             }
             Resource::Module(module) => {
+                // The server frees the module's texture references
+                self.texrefs.retain(|_, texref| texref.module != module);
                 self.server.remote_call_zero_copy::<cuModuleUnloadOut>(
                     Opcode::cuModuleUnload,
                     cuModuleUnloadIn {
@@ -841,7 +861,8 @@ pub(crate) fn cu_module_get_tex_ref(
     name: *const ::core::ffi::c_char,
 ) -> Result<(), CUerror> {
     let texref = unsafe { texref.as_mut() }.ok_or(CUerror::INVALID_VALUE)?;
-    let result = GlobalState::remote_call_framed_in::<cuModuleGetTexRefOut>(
+    let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
+    let result = state.server.remote_call_framed_in::<cuModuleGetTexRefOut>(
         Opcode::cuModuleGetTexRef,
         cuModuleGetTexRefIn {
             hmod: CudaEncode::encode(hmod),
@@ -850,6 +871,16 @@ pub(crate) fn cu_module_get_tex_ref(
                 .to_vec(),
         },
     )?;
+    let module = CudaEncode::encode(hmod).to_native();
+    state
+        .texrefs
+        .entry(result.texref.to_native())
+        .or_insert(TexrefCache {
+            module,
+            address: None,
+            format: None,
+            flags: None,
+        });
     *texref = CudaEncode::decode(result.texref);
     Ok(())
 }
@@ -911,15 +942,37 @@ pub(crate) fn cu_tex_ref_set_address_v2(
 ) -> Result<(), CUerror> {
     let mut bytes_fallback = 0usize;
     let byte_offset = unsafe { byte_offset.as_mut() }.unwrap_or(&mut bytes_fallback);
-    let result = GlobalState::remote_call_zero_copy::<cuTexRefSetAddress_v2Out>(
+    let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
+    let key = texref_key(tex_ref);
+    let address = CudaEncode::encode(dptr).to_native();
+    let bytes = bytes as u32;
+    if let Some(cache) = state.texrefs.get(&key) {
+        if address == 0 {
+            *byte_offset = 0;
+            return Ok(());
+        }
+        if let Some((bound, bound_bytes, offset)) = cache.address {
+            if (bound, bound_bytes) == (address, bytes) {
+                *byte_offset = offset as usize;
+                return Ok(());
+            }
+        }
+    }
+    let result = state.server.remote_call_zero_copy::<cuTexRefSetAddress_v2Out>(
         Opcode::cuTexRefSetAddress_v2,
         cuTexRefSetAddress_v2In {
             hTexRef: CudaEncode::encode(tex_ref),
             dptr: CudaEncode::encode(dptr),
-            bytes: u32_le::from_native(bytes as u32),
+            bytes: u32_le::from_native(bytes),
         },
-    )?;
-    *byte_offset = CudaEncode::decode(result.ByteOffset);
+    );
+    if let Some(cache) = state.texrefs.get_mut(&key) {
+        cache.address = match &result {
+            Ok(out) if address != 0 => Some((address, bytes, out.ByteOffset.to_native())),
+            _ => None,
+        };
+    }
+    *byte_offset = CudaEncode::decode(result?.ByteOffset);
     Ok(())
 }
 
@@ -935,13 +988,22 @@ pub(crate) fn cu_tex_ref_set_flags(
     tex_ref: CUtexref,
     flags: ::core::ffi::c_uint,
 ) -> Result<(), CUerror> {
-    GlobalState::remote_call_zero_copy::<cuTexRefSetFlagsOut>(
+    let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
+    let key = texref_key(tex_ref);
+    if state.texrefs.get(&key).and_then(|t| t.flags) == Some(flags) {
+        return Ok(());
+    }
+    let result = state.server.remote_call_zero_copy::<cuTexRefSetFlagsOut>(
         Opcode::cuTexRefSetFlags,
         cuTexRefSetFlagsIn {
             hTexRef: CudaEncode::encode(tex_ref),
             Flags: flags,
         },
-    )?;
+    );
+    if let Some(cache) = state.texrefs.get_mut(&key) {
+        cache.flags = result.is_ok().then_some(flags);
+    }
+    result?;
     Ok(())
 }
 
@@ -950,14 +1012,24 @@ pub(crate) fn cu_tex_ref_set_format(
     fmt: CUarray_format,
     num_packed_components: ::core::ffi::c_int,
 ) -> Result<(), CUerror> {
-    GlobalState::remote_call_zero_copy::<cuTexRefSetFormatOut>(
+    let mut state = GlobalState::get()?.lock().map_err(|_| CUerror::UNKNOWN)?;
+    let key = texref_key(tex_ref);
+    let format = (fmt.0, num_packed_components);
+    if state.texrefs.get(&key).and_then(|t| t.format) == Some(format) {
+        return Ok(());
+    }
+    let result = state.server.remote_call_zero_copy::<cuTexRefSetFormatOut>(
         Opcode::cuTexRefSetFormat,
         cuTexRefSetFormatIn {
             hTexRef: CudaEncode::encode(tex_ref),
             fmt: fmt.0.into(),
             NumPackedComponents: num_packed_components,
         },
-    )?;
+    );
+    if let Some(cache) = state.texrefs.get_mut(&key) {
+        cache.format = result.is_ok().then_some(format);
+    }
+    result?;
     Ok(())
 }
 

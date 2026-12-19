@@ -70,17 +70,24 @@ Read more about traces [here](troubleshooting.md).
 ### Physics that explodes or glitches
 
 Cloth or debris that flies apart, or objects pulled to the middle of the map,
-can come from GPU work running out of order. `zluda64_server` already waits
-for the GPU before every copy, which fixes this in Batman: Arkham Origins.
-To test other waits, set `ZLUDA_32BIT_SYNC` before starting the game, to a
-comma separated list of:
+can be fixed by making `zluda64_server` wait for the GPU at the right moments.
+By default it waits before downloads and before freeing memory, which fixes
+Batman: Arkham Origins on PhysX High. Why the wait before downloads is needed
+is not known yet. To test other waits, set `ZLUDA_32BIT_SYNC` before starting
+the game, to a comma separated list of:
 
 * `all`: wait before every call. Slowest, use it to check whether a problem
   is an ordering problem at all
-* `launch`, `copy`, `event`, `alloc`: wait before kernel launches, copies and
-  memsets, event and stream calls, or allocations
-* `nocopy`: don't wait before copies (the default does)
+* `launch`, `event`, `alloc`, `texref`: wait before kernel launches, event and
+  stream calls, allocations, or texture reference changes
+* `upload`, `download`, `devcopy`, `memset`: wait before uploads, downloads,
+  device to device copies or memsets. `copy` selects all four
+* `nocopy`, `notexref`: turn those waits off
 * `htod`: wait for every asynchronous upload to finish
+
+`ZLUDA_32BIT_STATS=<file>` makes `zluda64_server` write how often it waited
+and for how long, and the number of calls of each function, to `<file>` every
+5 seconds, and the totals over time to `<file>.csv`.
 
 Functions the game calls that ZLUDA doesn't support are listed in
 `%TEMP%\zluda32_unsupported.log`.
