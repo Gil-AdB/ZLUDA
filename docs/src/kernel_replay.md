@@ -69,6 +69,11 @@ Other options:
 * `--relocate-globals` rewrites only inside module globals.
 * `--pad <MIB>` keeps that much memory allocated during the replay. On the recording GPU, any remaining dependence on addresses then shows up as mismatches or errors.
 * `--dump <DIR>` saves the replayed contents of every region that differs, for comparing in detail.
+* `--time <N>` times each launch on the GPU, then restores its recorded input memory and runs it `N` more
+  times. It prints the median of each launch and, at the end, the GPU time per kernel; the JSON report has
+  `gpu_us_median`. Single timings on AMD can be off by tens of microseconds, so use `N` of 6 or more there.
+  Replaying the same capture with `--time` on an NVIDIA card and through ZLUDA compares kernel speed on
+  identical inputs.
 
 ## Limitations
 

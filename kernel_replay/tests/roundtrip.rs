@@ -401,11 +401,7 @@ fn replay_on_wrong_gpu_is_a_mismatch() {
     );
 }
 
-fn replay_indirect(
-    ptr_size: usize,
-    relocate_embedded: bool,
-    relocate_align: u64,
-) -> (Status, u64) {
+fn replay_indirect(ptr_size: usize, relocate_embedded: bool, relocate_align: u64) -> (Status, u64) {
     let report = replay_indirect_with(ptr_size, relocate_embedded, relocate_align, false);
     (report.status, report.embedded_pointer_candidates)
 }

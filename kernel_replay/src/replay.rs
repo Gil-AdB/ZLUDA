@@ -50,6 +50,15 @@ pub trait Driver {
         let _ = layout;
         self.launch(function, grid, block, shared_mem_bytes, args)
     }
+    /// Starts timing GPU work, see `Options::time`. Drivers that can't time
+    /// keep both default timer functions
+    fn timer_start(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// GPU time since `timer_start` in microseconds
+    fn timer_stop(&mut self) -> Result<Option<f64>, String> {
+        Ok(None)
+    }
     fn synchronize(&mut self) -> Result<(), String>;
 }
 
@@ -79,6 +88,12 @@ pub struct Options {
     /// that pointers stored in memory need no rewriting. Falls back to
     /// relocation when the driver hands out other addresses.
     pub same_addresses: bool,
+    /// Time the launch on the GPU (`LaunchReport::gpu_us`), and after
+    /// checking its result restore the recorded input memory and launch it
+    /// `time_repeats` more times (`gpu_us_median`). Single timings can be
+    /// off by tens of microseconds on AMD, the median of several is not
+    pub time: bool,
+    pub time_repeats: u32,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -109,6 +124,12 @@ pub struct LaunchReport {
     pub embedded_pointers_relocated: bool,
     /// Every allocation got its recorded address, see `Options::same_addresses`
     pub same_addresses: bool,
+    /// GPU time of the launch in microseconds, see `Options::time`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_us: Option<f64>,
+    /// Median of that launch and its repeats
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_us_median: Option<f64>,
     pub notes: Vec<String>,
     /// With `Options::keep_actual`: region id and its contents after the
     /// replayed launch, for every region that differs
@@ -200,6 +221,8 @@ pub fn replay_launch(
         embedded_pointer_candidates: 0,
         embedded_pointers_relocated: options.relocate_embedded,
         same_addresses: false,
+        gpu_us: None,
+        gpu_us_median: None,
         notes: launch.notes.clone(),
         actual: Vec::new(),
     };
@@ -342,7 +365,8 @@ fn replay_inner(
         }
     }
 
-    // Upload the recorded input memory
+    // Upload the recorded input memory, kept for timed repeats
+    let mut uploaded = Vec::new();
     for (region, base) in launch.regions.iter().zip(map.new_base.clone()) {
         let mut data = store
             .get_region(region.size, &region.pre)
@@ -362,6 +386,9 @@ fn replay_inner(
             }
         }
         driver.write(base, &data)?;
+        if options.time && options.time_repeats > 0 {
+            uploaded.push((base, data));
+        }
     }
 
     // Kernel arguments with their pointers moved to the new allocations
@@ -403,29 +430,48 @@ fn replay_inner(
     }
 
     let function = driver.get_function(module, &launch.kernel)?;
-    if options.kernel_params {
+    let layout = if options.kernel_params {
         let layouts = crate::ptx_params::entry_layouts(&String::from_utf8_lossy(&ptx));
-        let layout = layouts
-            .get(&launch.kernel)
-            .ok_or_else(|| format!("no parameter list for {} in its PTX", launch.kernel))?;
-        driver.launch_with_kernel_params(
-            function,
-            launch.grid,
-            launch.block,
-            launch.shared_mem_bytes,
-            &args,
-            layout,
-        )?;
+        Some(
+            layouts
+                .get(&launch.kernel)
+                .cloned()
+                .ok_or_else(|| format!("no parameter list for {} in its PTX", launch.kernel))?,
+        )
     } else {
-        driver.launch(
-            function,
-            launch.grid,
-            launch.block,
-            launch.shared_mem_bytes,
-            &args,
-        )?;
-    }
-    driver.synchronize()?;
+        None
+    };
+    let run = |driver: &mut dyn Driver| -> Result<Option<f64>, String> {
+        if options.time {
+            driver.synchronize()?;
+            driver.timer_start()?;
+        }
+        match &layout {
+            Some(layout) => driver.launch_with_kernel_params(
+                function,
+                launch.grid,
+                launch.block,
+                launch.shared_mem_bytes,
+                &args,
+                layout,
+            )?,
+            None => driver.launch(
+                function,
+                launch.grid,
+                launch.block,
+                launch.shared_mem_bytes,
+                &args,
+            )?,
+        }
+        let time = if options.time {
+            driver.timer_stop()?
+        } else {
+            None
+        };
+        driver.synchronize()?;
+        Ok(time)
+    };
+    report.gpu_us = run(driver)?;
 
     report.no_recorded_output = !launch.regions.iter().any(|r| r.is_output());
     let is_relocated = |expected: u64, actual: u64| map.translate(expected) == Some(actual);
@@ -462,5 +508,19 @@ fn replay_inner(
             }
         }
     }
+    // Timed repeats from the same input memory
+    let mut times = report.gpu_us.into_iter().collect::<Vec<_>>();
+    for _ in 0..if options.time {
+        options.time_repeats
+    } else {
+        0
+    } {
+        for (base, data) in &uploaded {
+            driver.write(*base, data)?;
+        }
+        times.extend(run(driver)?);
+    }
+    times.sort_by(f64::total_cmp);
+    report.gpu_us_median = times.get(times.len() / 2).copied();
     Ok(status)
 }

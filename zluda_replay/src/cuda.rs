@@ -75,6 +75,10 @@ cuda_api! {
     fn cuTexRefSetFlags(texture: Handle, flags: u32);
     fn cuTexRefSetFilterMode(texture: Handle, mode: u32);
     fn cuTexRefSetAddressMode(texture: Handle, dim: i32, mode: u32);
+    fn cuEventCreate(event: *mut Handle, flags: u32);
+    fn cuEventRecord(event: Handle, stream: Handle);
+    fn cuEventSynchronize(event: Handle);
+    fn cuEventElapsedTime(milliseconds: *mut f32, start: Handle, end: Handle);
     fn cuLaunchKernel(
         function: Handle,
         grid_x: u32,
@@ -130,6 +134,9 @@ pub struct Cuda {
     context: Handle,
     /// ZLUDA's 32-bit nvcuda only has the asynchronous device to host copy
     use_async_read: bool,
+    /// Start and end event for timing launches and an empty kernel, created
+    /// on first use
+    timer: Option<(Handle, Handle, Handle)>,
     pub device_name: String,
     // Declared last, it must outlive the function pointers in `api`
     _library: Library,
@@ -145,6 +152,7 @@ impl Cuda {
                 api,
                 context: ptr::null_mut(),
                 use_async_read: false,
+                timer: None,
                 device_name: String::new(),
                 _library: library,
             };
@@ -396,5 +404,51 @@ impl Driver for Cuda {
 
     fn synchronize(&mut self) -> Result<(), String> {
         unsafe { self.cuCtxSynchronize() }
+    }
+
+    fn timer_start(&mut self) -> Result<(), String> {
+        let (start, _, empty) = match self.timer {
+            Some(timer) => timer,
+            None => {
+                const EMPTY: &str = ".version 3.0\n.target sm_20\n.address_size 32\n.visible .entry zluda_replay_empty()\n{\n    ret;\n}\n\0";
+                let ptx = if size_of::<usize>() == 8 {
+                    EMPTY.replace("address_size 32", "address_size 64")
+                } else {
+                    EMPTY.to_string()
+                };
+                let (mut start, mut end, mut module, mut empty) = (
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                unsafe {
+                    self.cuEventCreate(&mut start, 0)?;
+                    self.cuEventCreate(&mut end, 0)?;
+                    self.cuModuleLoadData(&mut module, ptx.as_ptr().cast())?;
+                    self.cuModuleGetFunction(&mut empty, module, c"zluda_replay_empty".as_ptr())?;
+                }
+                *self.timer.insert((start, end, empty))
+            }
+        };
+        // On an idle GPU some drivers (AMD through ZLUDA) stamp the start
+        // event differently from the end event, which can make short
+        // launches come out negative. After a kernel both are GPU times.
+        // An empty packed buffer, the only kind ZLUDA's 32-bit nvcuda takes
+        self.launch(empty as u64, [1; 3], [1; 3], 0, &[])?;
+        unsafe { self.cuEventRecord(start, ptr::null_mut()) }
+    }
+
+    fn timer_stop(&mut self) -> Result<Option<f64>, String> {
+        let Some((start, end, _)) = self.timer else {
+            return Ok(None);
+        };
+        let mut ms = 0f32;
+        unsafe {
+            self.cuEventRecord(end, ptr::null_mut())?;
+            self.cuEventSynchronize(end)?;
+            self.cuEventElapsedTime(&mut ms, start, end)?;
+        }
+        Ok(Some(ms as f64 * 1000.0))
     }
 }

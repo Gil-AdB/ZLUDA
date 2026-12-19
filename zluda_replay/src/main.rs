@@ -4,6 +4,7 @@ mod selftest;
 use kernel_replay::diff::Tolerance;
 use kernel_replay::format::{CaptureInfo, Launch, RegionKind, Store};
 use kernel_replay::replay::{replay_launch, LaunchReport, Options, Status};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -47,6 +48,10 @@ OPTIONS for run:
                            addresses (a control for relocation mistakes)
     --dump <DIR>           Save the replayed contents of every region that
                            differs, as <DIR>/<SEQ>_region<ID>.bin
+    --time <N>             Time each launch on the GPU, then restore its input
+                           memory and time it N more times; prints the median
+                           and a summary of the slowest kernels (use N >= 4 on
+                           AMD, where single timings are noisy)
 
 selftest runs a small built-in kernel and checks its output. Run it under
 zluda_trace with ZLUDA_CAPTURE=1 to produce a minimal capture.
@@ -126,6 +131,10 @@ fn parse_run_args(mut args: impl Iterator<Item = String>) -> Result<RunArgs, Str
             "--from" => result.from = Some(parse(&arg, args.next())?),
             "--same-addresses" => result.options.same_addresses = true,
             "--pad" => result.pad_mib = parse(&arg, args.next())?,
+            "--time" => {
+                result.options.time = true;
+                result.options.time_repeats = parse(&arg, args.next())?;
+            }
             "--dump" => {
                 result.dump = Some(PathBuf::from(parse::<String>(&arg, args.next())?));
                 result.options.keep_actual = true;
@@ -215,7 +224,13 @@ fn print_report(report: &LaunchReport) {
         Status::Mismatch => "MISMATCH",
         Status::Error => "ERROR",
     };
-    println!("{:>6}  {:<16}  {}", report.seq, status, report.kernel);
+    match report.gpu_us_median {
+        Some(us) => println!(
+            "{:>6}  {:<16} {:>9.1} us  {}",
+            report.seq, status, us, report.kernel
+        ),
+        None => println!("{:>6}  {:<16}  {}", report.seq, status, report.kernel),
+    }
     if let Some(error) = &report.error {
         println!("          {error}");
     }
@@ -342,6 +357,7 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
         "\n{} launches: {exact} exact, {within} within tolerance, {mismatched} mismatched, {errors} errors",
         reports.len()
     );
+    print_time_summary(&reports);
     if let Some(path) = &args.json {
         let json = JsonReport {
             capture: args.capture.display().to_string(),
@@ -363,6 +379,31 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// GPU time per kernel over all its replayed launches, slowest first
+fn print_time_summary(reports: &[LaunchReport]) {
+    let mut kernels: BTreeMap<&str, (u32, f64)> = BTreeMap::new();
+    for report in reports {
+        if let Some(us) = report.gpu_us_median {
+            let entry = kernels.entry(&report.kernel).or_default();
+            entry.0 += 1;
+            entry.1 += us;
+        }
+    }
+    if kernels.is_empty() {
+        return;
+    }
+    let mut kernels = kernels.into_iter().collect::<Vec<_>>();
+    kernels.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+    println!("\nGPU time per kernel (median run of each launch):");
+    for (kernel, (launches, us)) in kernels.iter().take(40) {
+        println!(
+            "  {:10.1} us total {launches:6} launches {:9.1} us each  {kernel}",
+            us,
+            us / *launches as f64
+        );
+    }
 }
 
 fn selftest(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {

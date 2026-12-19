@@ -87,7 +87,10 @@ the game, to a comma separated list of:
 
 `ZLUDA_32BIT_STATS=<file>` makes `zluda64_server` write how often it waited
 and for how long, and the number of calls of each function, to `<file>` every
-5 seconds, and the totals over time to `<file>.csv`.
+5 seconds, and the totals over time to `<file>.csv`. With
+`ZLUDA_32BIT_PROFILE=1` as well, it also times every kernel launch on the GPU
+and lists the kernels by total GPU time. This costs some speed, so only use it
+for measuring.
 
 Functions the game calls that ZLUDA doesn't support are listed in
 `%TEMP%\zluda32_unsupported.log`.

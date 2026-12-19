@@ -35,6 +35,7 @@ struct State {
     /// if that failed) and the bytes of it the queued uploads still read
     staging: Option<*mut u8>,
     staging_used: usize,
+    profiler: Option<Profiler>,
     stats: Stats,
 }
 
@@ -69,13 +70,67 @@ struct Stats {
     staged_uploads: u64,
     texref_applied: u64,
     texref_skipped: u64,
+    /// GPU time of each kernel with `ZLUDA_32BIT_PROFILE`: launches, ms
+    kernels: FxHashMap<Rc<str>, (u64, f64)>,
+    kernel_ms: f64,
+}
+
+/// With `ZLUDA_32BIT_STATS` and `ZLUDA_32BIT_PROFILE` set, every launch is
+/// bracketed by two events and its GPU time added up per kernel
+struct Profiler {
+    free_events: Vec<CUevent>,
+    /// Launches whose events have not been read yet, in launch order
+    pending: std::collections::VecDeque<(Rc<str>, CUevent, CUevent)>,
+}
+
+impl Profiler {
+    fn enabled() -> bool {
+        std::env::var_os("ZLUDA_32BIT_STATS").is_some()
+            && std::env::var_os("ZLUDA_32BIT_PROFILE").is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    fn event(&mut self) -> Result<CUevent, CUerror> {
+        if let Some(event) = self.free_events.pop() {
+            return Ok(event);
+        }
+        let mut event = unsafe { mem::zeroed() };
+        unsafe { cuEventCreate(&mut event, 0) }?;
+        Ok(event)
+    }
+
+    /// Adds up the launches that finished. `idle` says that all of them did
+    fn collect(&mut self, stats: &mut Stats, idle: bool) {
+        while let Some((_, _, end)) = self.pending.front() {
+            if !idle && unsafe { cuEventQuery(*end) }.is_err() {
+                break;
+            }
+            let (name, start, end) = self.pending.pop_front().unwrap();
+            let mut ms = 0f32;
+            if unsafe { cuEventElapsedTime(&mut ms, start, end) }.is_ok() {
+                let entry = stats.kernels.entry(name).or_default();
+                entry.0 += 1;
+                entry.1 += ms as f64;
+                stats.kernel_ms += ms as f64;
+            }
+            self.free_events.push(start);
+            self.free_events.push(end);
+        }
+    }
 }
 
 impl Stats {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let path: Option<std::path::PathBuf> =
+            std::env::var_os("ZLUDA_32BIT_STATS").map(Into::into);
+        // A new run starts a new series
+        if let Some(path) = &path {
+            let mut series = path.clone().into_os_string();
+            series.push(".csv");
+            let _ = std::fs::remove_file(series);
+        }
         Stats {
-            path: std::env::var_os("ZLUDA_32BIT_STATS").map(Into::into),
+            path,
             start: now,
             last_write: now,
             calls: BTreeMap::new(),
@@ -83,6 +138,8 @@ impl Stats {
             staged_uploads: 0,
             texref_applied: 0,
             texref_skipped: 0,
+            kernels: FxHashMap::default(),
+            kernel_ms: 0.0,
         }
     }
 
@@ -97,8 +154,9 @@ impl Stats {
         }
         self.last_write = std::time::Instant::now();
         let mut text = format!("seconds {}\n", self.start.elapsed().as_secs());
-        for (reason, (waits, skipped, micros)) in
-            ["setting", "free", "texref", "staging full"].iter().zip(self.waits)
+        for (reason, (waits, skipped, micros)) in ["setting", "free", "texref", "staging full"]
+            .iter()
+            .zip(self.waits)
         {
             text += &format!(
                 "wait {reason}: {waits} waits, {skipped} skipped (GPU idle), {} ms\n",
@@ -110,6 +168,17 @@ impl Stats {
             self.texref_applied, self.texref_skipped
         );
         text += &format!("uploads through pinned memory: {}\n", self.staged_uploads);
+        if !self.kernels.is_empty() {
+            text += &format!("kernel GPU time: {:.0} ms\n", self.kernel_ms);
+            let mut kernels = self.kernels.iter().collect::<Vec<_>>();
+            kernels.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+            for (name, (launches, ms)) in kernels.iter().take(60) {
+                text += &format!(
+                    "  {ms:10.1} ms {launches:9} launches {:8.1} us/launch  {name}\n",
+                    ms * 1000.0 / *launches as f64
+                );
+            }
+        }
         for (name, count) in &self.calls {
             text += &format!("{name} {count}\n");
         }
@@ -118,18 +187,22 @@ impl Stats {
         let mut series = path.clone().into_os_string();
         series.push(".csv");
         let new_file = !std::path::Path::new(&series).exists();
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&series) {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&series)
+        {
             use std::io::Write;
             if new_file {
                 let _ = writeln!(
                     file,
-                    "seconds,calls,launches,copy_waits,copy_wait_ms,texref_waits,texref_wait_ms,free_wait_ms,texref_applied,texref_skipped"
+                    "seconds,calls,launches,copy_waits,copy_wait_ms,texref_waits,texref_wait_ms,free_wait_ms,texref_applied,texref_skipped,kernel_gpu_ms"
                 );
             }
             let [setting, free, texref, _] = self.waits;
             let _ = writeln!(
                 file,
-                "{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{:.0}",
                 self.start.elapsed().as_secs(),
                 self.calls.values().sum::<u64>(),
                 self.calls.get("cuLaunchKernel").copied().unwrap_or(0),
@@ -139,7 +212,8 @@ impl Stats {
                 texref.2 / 1000,
                 free.2 / 1000,
                 self.texref_applied,
-                self.texref_skipped
+                self.texref_skipped,
+                self.kernel_ms
             );
         }
     }
@@ -281,6 +355,7 @@ impl Global {
 
 struct Function {
     globals: Rc<Vec<Global>>,
+    name: Rc<str>,
 }
 
 struct Allocator {
@@ -455,6 +530,9 @@ impl State {
         stats.2 += start.elapsed().as_micros() as u64;
         self.gpu_busy = false;
         self.staging_used = 0;
+        if let Some(profiler) = &mut self.profiler {
+            profiler.collect(&mut self.stats, true);
+        }
         Ok(())
     }
 
@@ -474,6 +552,10 @@ impl State {
             gpu_busy: true,
             staging: None,
             staging_used: 0,
+            profiler: Profiler::enabled().then(|| Profiler {
+                free_events: Vec::new(),
+                pending: Default::default(),
+            }),
             stats: Stats::new(),
         })
     }
@@ -524,7 +606,11 @@ impl SyncSettings {
                 alloc: false,
             };
             let text = std::env::var("ZLUDA_32BIT_SYNC").unwrap_or_default();
-            for word in text.split(',').map(str::trim).filter(|w| !w.is_empty() && *w != "0") {
+            for word in text
+                .split(',')
+                .map(str::trim)
+                .filter(|w| !w.is_empty() && *w != "0")
+            {
                 match word {
                     "all" => settings.all = true,
                     "htod" => settings.htod = true,
@@ -1280,12 +1366,16 @@ fn cu_tex_ref_set_address_v2(
     if address == 0 {
         state.handles.get::<CUtexref>(id)?;
         state.stats.texref_skipped += 1;
-        return Ok(cuTexRefSetAddress_v2Out { ByteOffset: 0.into() });
+        return Ok(cuTexRefSetAddress_v2Out {
+            ByteOffset: 0.into(),
+        });
     }
     if let Some((bound, bound_bytes, offset)) = state.texrefs.get(&id).and_then(|t| t.address) {
         if (bound, bound_bytes) == (address, bytes) {
             state.stats.texref_skipped += 1;
-            return Ok(cuTexRefSetAddress_v2Out { ByteOffset: offset.into() });
+            return Ok(cuTexRefSetAddress_v2Out {
+                ByteOffset: offset.into(),
+            });
         }
     }
     // Let queued launches finish with the old binding. Tested on its own,
@@ -1298,11 +1388,18 @@ fn cu_tex_ref_set_address_v2(
     let mut byte_offset = 0;
     let dptr = CUdeviceptr_v2(state.devmemory.translate(address)?);
     let result = unsafe {
-        cuTexRefSetAddress_v2(&mut byte_offset, state.handles.get(id)?, dptr, bytes as usize)
+        cuTexRefSetAddress_v2(
+            &mut byte_offset,
+            state.handles.get(id)?,
+            dptr,
+            bytes as usize,
+        )
     };
     // After a failure the driver's binding is unknown
     state.texrefs.entry(id).or_default().address =
-        result.is_ok().then_some((address, bytes, byte_offset as u32));
+        result
+            .is_ok()
+            .then_some((address, bytes, byte_offset as u32));
     result?;
     Ok(cuTexRefSetAddress_v2Out {
         ByteOffset: (byte_offset as u32).into(),
@@ -1380,7 +1477,18 @@ fn cu_launch_kernel(
     for g in globals.iter() {
         params.push(ptr::from_ref(g).cast_mut().cast());
     }
-    unsafe {
+    let stream = CUstream(state.handles.get(input.stream.to_native())?);
+    let name = Rc::clone(&function_info.name);
+    let events = match &mut state.profiler {
+        Some(profiler) => {
+            let start = profiler.event()?;
+            let end = profiler.event()?;
+            unsafe { cuEventRecord(start, stream) }?;
+            Some((profiler, start, end))
+        }
+        None => None,
+    };
+    let result = unsafe {
         cuLaunchKernel(
             function,
             input.grid_dim_x.to_native(),
@@ -1390,11 +1498,23 @@ fn cu_launch_kernel(
             input.block_dim_y.to_native(),
             input.block_dim_z.to_native(),
             input.shared_mem_bytes.to_native(),
-            CUstream(state.handles.get(input.stream.to_native())?),
+            stream,
             params.as_mut_ptr(),
             std::ptr::null_mut(),
         )
-    }?;
+    };
+    if let Some((profiler, start, end)) = events {
+        if result.is_ok() && unsafe { cuEventRecord(end, stream) }.is_ok() {
+            profiler.pending.push_back((name, start, end));
+            if profiler.pending.len() > 4096 {
+                profiler.collect(&mut state.stats, false);
+            }
+        } else {
+            profiler.free_events.push(start);
+            profiler.free_events.push(end);
+        }
+    }
+    result?;
     Ok(cuLaunchKernelOut {})
 }
 
@@ -1459,7 +1579,11 @@ fn cu_memcpy_hto_d_async_v2(
         if state.staging.is_none() {
             let mut pinned = ptr::null_mut();
             let allocated = unsafe { cuMemHostAlloc(&mut pinned, STAGING_SIZE, 0) };
-            state.staging = Some(if allocated.is_ok() { pinned.cast() } else { ptr::null_mut() });
+            state.staging = Some(if allocated.is_ok() {
+                pinned.cast()
+            } else {
+                ptr::null_mut()
+            });
         }
         let base = state.staging.unwrap_or(ptr::null_mut());
         if !base.is_null() {
@@ -1526,6 +1650,8 @@ fn cu_module_get_function(
         .entry(hfunc)
         .or_insert_with(|| Function {
             globals: Rc::clone(&state.modules.modules[&CUmodule(hmod)].globals),
+            name: String::from_utf8_lossy(input.name.split(|&b| b == 0).next().unwrap_or(&[]))
+                .into(),
         });
     Ok(cuModuleGetFunctionOut {
         hfunc: u32_le::from_native(state.handles.insert(hfunc.0)),
